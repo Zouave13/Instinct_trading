@@ -151,6 +151,7 @@ export class FakeTrading implements TradingPort {
   /** Ordres ouverts passés HORS DTrader (site Polymarket, autre outil) sur le même wallet. */
   externalOpen: UpstreamOrder[] = [];
   failWalletOrders = false;
+  duringPost: ((orderHash: string) => Promise<void>) | null = null;
   async listWalletOpenOrders() {
     if (this.failWalletOrders) throw new UpstreamUnavailableError("wallet orders indisponibles");
     return [...[...this.remote.values()].filter((o) => o.status === "live"), ...this.externalOpen];
@@ -191,6 +192,8 @@ export class FakeTrading implements TradingPort {
     }
     if (this.behavior === "reject") return { kind: "rejected", code: "INVALID_ORDER_NOT_ENOUGH_BALANCE", message: "not enough balance / allowance" };
     record();
+    // Permet de simuler une réconciliation qui avance l'ordre PENDANT que la réponse du POST est en route.
+    if (this.duringPost) await this.duringPost(p.orderHash);
     return { kind: "accepted", orderId: p.orderHash, status: "live", makingAmount: null, takingAmount: null, tradeIds: [] };
   }
   async cancelOrder(id: string): Promise<CancelOutcome> {

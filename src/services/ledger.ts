@@ -127,6 +127,39 @@ export async function getOrderRow(q: Queryable, uuid: string, forUpdate = false)
   return rows[0] ?? null;
 }
 
+/**
+ * Machine à états des ordres. Les états finaux (filled, cancelled, expired, rejected) n'ont AUCUNE sortie : un
+ * événement ancien ou une course entre l'API et la réconciliation ne peut pas faire revenir un ordre terminé.
+ * partially_filled -> open : correction lorsqu'un fill est annulé (règlement échoué) alors que l'ordre vit encore.
+ */
+const NEXT_STATES: Record<OrderState, readonly OrderState[]> = {
+  received: ["validated", "rejected"],
+  validated: ["submitting", "open", "partially_filled", "filled", "rejected"],
+  submitting: ["open", "partially_filled", "filled", "cancelled", "expired", "rejected", "unknown"],
+  unknown: ["open", "partially_filled", "filled", "cancelled", "expired", "rejected"],
+  open: ["partially_filled", "filled", "cancelled", "expired"],
+  partially_filled: ["open", "filled", "cancelled", "expired"],
+  filled: [],
+  cancelled: [],
+  expired: [],
+  rejected: []
+};
+
+export function canTransition(from: OrderState, to: OrderState): boolean {
+  return from === to || NEXT_STATES[from].includes(to);
+}
+
+export class IllegalTransitionError extends Error {
+  constructor(
+    readonly from: OrderState,
+    readonly to: OrderState,
+    readonly reason: "interdite" | "concurrente"
+  ) {
+    super(reason === "interdite" ? `Transition interdite ${from} -> ${to}` : `État modifié concurremment (attendu ${from})`);
+    this.name = "IllegalTransitionError";
+  }
+}
+
 /** Transition d'état journalisée + événement order.updated + notification Telegram (même transaction). */
 export async function transition(
   q: Queryable,
@@ -137,15 +170,18 @@ export async function transition(
   patch: Record<string, unknown> = {},
   details: Record<string, unknown> = {}
 ): Promise<OrderRow> {
+  if (!canTransition(order.state, to)) throw new IllegalTransitionError(order.state, to, "interdite");
   const sets: string[] = ["state = $2", "updated_at = now()"];
-  const vals: unknown[] = [order.id, to];
+  const vals: unknown[] = [order.id, to, order.state];
   for (const [k, val] of Object.entries(patch)) {
     if (!/^[a-z_]+$/.test(k)) throw new Error("colonne invalide");
     vals.push(val);
     sets.push(`${k} = $${vals.length}`);
   }
-  const { rows } = await q.query<OrderRow>(`UPDATE orders SET ${sets.join(", ")} WHERE id = $1 RETURNING *`, vals);
-  const updated = rows[0]!;
+  // Garde de concurrence : l'état en base doit encore être celui lu par l'appelant.
+  const { rows } = await q.query<OrderRow>(`UPDATE orders SET ${sets.join(", ")} WHERE id = $1 AND state = $3 RETURNING *`, vals);
+  const updated = rows[0];
+  if (!updated) throw new IllegalTransitionError(order.state, to, "concurrente");
   if (order.state !== to || Object.keys(details).length > 0) {
     await q.query(`INSERT INTO order_events (order_uuid, from_state, to_state, source, details) VALUES ($1,$2,$3,$4,$5)`, [
       order.id,
@@ -343,10 +379,19 @@ export async function ledgerPositions(q: Queryable, accountId: string): Promise<
 export async function addExternalOpenOrders(q: Queryable, exposure: ExposureState, upstreamOpen: UpstreamOrder[]): Promise<number> {
   const ids = upstreamOpen.map((o) => o.order_id).filter((x) => x.length > 0);
   if (ids.length === 0) return 0;
+  // Un ordre DTrader encore « unknown » n'a pas toujours d'order_id confirmé : il est reconnu par son hash
+  // pré-calculé (sinon il serait compté deux fois : réservation locale + ordre « externe »).
+  const lowered = ids.map((x) => x.toLowerCase());
   const known = new Set(
-    (await q.query<{ order_id: string }>("SELECT order_id FROM orders WHERE order_id = ANY($1)", [ids])).rows.map((r) => r.order_id)
+    (
+      await q.query<{ k: string }>(
+        `SELECT lower(order_id) AS k FROM orders WHERE lower(order_id) = ANY($1)
+         UNION SELECT lower(precomputed_order_hash) FROM orders WHERE lower(precomputed_order_hash) = ANY($1)`,
+        [lowered]
+      )
+    ).rows.map((r) => r.k)
   );
-  const external = upstreamOpen.filter((o) => o.order_id && !known.has(o.order_id));
+  const external = upstreamOpen.filter((o) => o.order_id && !known.has(o.order_id.toLowerCase()));
   if (external.length === 0) return 0;
   const meta = new Map(
     (await q.query<{ asset_id: string; market_id: string; event_id: string | null }>(

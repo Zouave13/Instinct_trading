@@ -5,6 +5,7 @@ import { GrammyTelegramClient } from "./telegram/client.js";
 import { TelegramCommands } from "./telegram/commands.js";
 import { CallbackDelivery } from "./workers/callbacks.js";
 import { clearJobError, HealthWatch, setHealth, setJobError } from "./workers/health.js";
+import { acquireWorkerLock, workerLockHeld } from "./workers/lock.js";
 import { MarketWatch } from "./workers/market-watch.js";
 import { checkSessionKeyExpiry } from "./workers/session-key.js";
 import { PaperEngine } from "./workers/paper-engine.js";
@@ -19,18 +20,28 @@ const HEARTBEAT_FILE = process.env.WORKER_HEARTBEAT_FILE ?? "/tmp/dtrader-worker
 
 const rt = await bootstrap("worker");
 const { db, logger, config, services } = rt;
+let stopping = false;
 
 // Instance unique : verrou consultatif de session tenu pendant toute la vie du worker.
 const lockClient = await db.connect();
-const { rows } = await lockClient.query<{ ok: boolean }>("SELECT pg_try_advisory_lock(hashtextextended('dtrader-worker', 0)) AS ok");
-if (!rows[0]?.ok) {
+if (!(await acquireWorkerLock(lockClient))) {
   logger.error("un autre worker DTrader est déjà actif : arrêt");
   lockClient.release();
   await db.end();
   process.exit(1);
 }
+// Si la connexion du verrou est perdue, PostgreSQL libère le verrou et un autre worker peut l'obtenir : ce
+// processus s'arrête alors immédiatement (Docker le relance, il attendra le verrou) plutôt que de continuer
+// comme s'il était encore l'unique exécuteur.
+function lockLost(reason: string): never {
+  logger.fatal({ reason }, "verrou d'exclusivité du worker perdu : arrêt immédiat");
+  process.exit(70);
+}
+lockClient.on("error", (err) => lockLost(err instanceof Error ? err.message : "erreur de connexion"));
+lockClient.on("end", () => {
+  if (!stopping) lockLost("connexion du verrou fermée");
+});
 
-let stopping = false;
 const timers: NodeJS.Timeout[] = [];
 const running = new Set<Promise<unknown>>();
 
@@ -168,6 +179,13 @@ if (rt.trading?.signerKind === "session_key") {
 // Alerte Telegram + événement system.degraded sur dégradation durable d'un composant, puis rétablissement.
 const healthWatch = new HealthWatch({ db, notifier: services.notifier });
 every("health_watch", 60, () => healthWatch.check(), false);
+// Exclusivité vérifiée toutes les 15 s sur la connexion du verrou (au-delà des événements de connexion).
+every("worker_lock", 15, async () => {
+  if (!stopping && !(await workerLockHeld(lockClient))) lockLost("verrou absent de pg_locks pour cette session");
+}, false);
+// Reprise périodique (pas seulement au démarrage du worker) : un arrêt de l'API pendant une soumission laisse un
+// ordre en « submitting » ; il passe en « unknown » (jamais resoumis) puis la réconciliation le résout par hash.
+every("recovery", 60, () => services.orders.recoverInterrupted(120), false);
 every("worker_heartbeat", 30, async () => {
   await setHealth(db, "worker", "ok", { pid: process.pid });
   // Fichier de vie local pour le healthcheck du conteneur (aucune donnée sensible).

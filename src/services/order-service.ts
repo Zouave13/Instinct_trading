@@ -449,6 +449,8 @@ export class OrderService {
       if (!(err instanceof UncertainSubmissionError)) this.deps.logger.error({ err }, "erreur inattendue de soumission");
       const row = await withTransaction(this.db, async (c) => {
         const r = (await getOrderRow(c, submitting.id, true))!;
+        // La réconciliation a déjà établi l'état réel : ne pas le remplacer par « unknown ».
+        if (r.state !== "submitting") return r;
         const u = await transition(c, this.deps.notifier, r, "unknown", "live_executor", { unknown_since: new Date(), reconcile_state: "pending" }, { reason: "soumission_indeterminee" });
         await this.deps.notifier.emit(c, "system.degraded", { component: "order_submission", reason: "soumission_indeterminee", order_uuid: r.id }, `degraded:submit:${r.id}`);
         return u;
@@ -472,6 +474,11 @@ export class OrderService {
     const final = await withTransaction(this.db, async (c) => {
       const r = (await getOrderRow(c, submitting.id, true))!;
       const matches = outcome.orderId.toLowerCase() === prepared.orderHash.toLowerCase();
+      if (r.state !== "submitting" && r.state !== "unknown") {
+        // Déjà avancé par la réconciliation (ex. exécuté) : seul l'identifiant manquant est complété.
+        await c.query("UPDATE orders SET order_id = COALESCE(order_id, $2) WHERE id = $1", [r.id, outcome.orderId]);
+        return (await getOrderRow(c, r.id))!;
+      }
       const u = await transition(c, this.deps.notifier, r, "open", "live_executor", {
         order_id: outcome.orderId,
         upstream_status: outcome.status,
@@ -488,6 +495,12 @@ export class OrderService {
   private async finalizeReject(uuid: string, code: ErrorCode, reason: string): Promise<OrderRow> {
     return withTransaction(this.db, async (c) => {
       const r = (await getOrderRow(c, uuid, true))!;
+      if (r.state !== "validated" && r.state !== "submitting") {
+        // Refus reçu alors que l'état a déjà évolué (réconciliation) : contradiction signalée, rien n'est écrasé.
+        await c.query("UPDATE orders SET reconcile_state = 'divergent' WHERE id = $1", [r.id]);
+        await this.deps.notifier.emit(c, "system.degraded", { component: "order_submission", reason: "refus_apres_evolution", order_uuid: r.id, state: r.state }, `degraded:reject:${r.id}`);
+        return r;
+      }
       const u = await transition(c, this.deps.notifier, r, "rejected", "live_executor", { reject_code: code, reject_reason: reason.slice(0, 500) });
       return recomputeOrder(c, u.id);
     });
@@ -523,6 +536,10 @@ export class OrderService {
 
   async cancel(actor: Actor, input: { order_id?: string | undefined; client_order_id?: string | undefined }) {
     const row = input.order_id ? await this.findOrder(input.order_id) : await this.findByClientOrderId(input.client_order_id!);
+    // Un agent (Instinct) n'agit que sur ses propres ordres ; l'utilisateur (Telegram, administrateur) sur tous.
+    if (actor.principal.kind === "agent" && row.principal_id !== null && row.principal_id !== actor.principal.id) {
+      throw new DTraderError("acces_interdit", "Ordre d'un autre principal : annulation réservée à son auteur ou à l'administrateur");
+    }
     await audit(this.db, { principalId: actor.principal.id, actor: actor.label, action: "order.cancel_requested", requestId: actor.requestId, details: { order_uuid: row.id } });
     if (row.state === "cancelled") return { order: presentOrder(row), cancel: "already_cancelled" as const };
     if (isTerminal(row.state)) throw new DTraderError("etat_incompatible", `Ordre dans un état terminal (${row.state})`, { details: { order: presentOrder(row) } });

@@ -5,6 +5,7 @@ import { evaluateLiveGate } from "../risk/eligibility.js";
 import type { LiveGateResult } from "../risk/eligibility.js";
 
 const GEO_TTL_MS = 60 * 60 * 1000;
+const GEO_FAILURE_TTL_MS = 60 * 1000;
 const CLOSED_ONLY_TTL_MS = 10 * 60 * 1000;
 
 /** Évaluation (avec cache court) des prérequis du live : configuration, déclaration, geoblock serveur, close-only. */
@@ -19,7 +20,10 @@ export class LiveGateService {
   ) {}
 
   async geoblock(force = false): Promise<GeoblockResult> {
-    if (!force && this.geo && Date.now() - this.geo.at < GEO_TTL_MS && this.geo.value.blocked !== null) return this.geo.value;
+    // Résultat valide : 1 h. Échec : 60 s (le live reste bloqué ; évite de multiplier les appels sortants
+    // à chaque /status pendant une indisponibilité).
+    const ttl = this.geo?.value.blocked === null ? GEO_FAILURE_TTL_MS : GEO_TTL_MS;
+    if (!force && this.geo && Date.now() - this.geo.at < ttl) return this.geo.value;
     const value = await this.market.checkGeoblock();
     this.geo = { at: Date.now(), value };
     return value;
