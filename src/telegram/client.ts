@@ -36,4 +36,8 @@ export class GrammyTelegramClient implements TelegramClient {
   async getUpdates(offset: number, timeoutSeconds: number) {
     return this.api.getUpdates({ offset, timeout: timeoutSeconds, allowed_updates: ["message"] });
   }
+  /** Menu des commandes affiché par Telegram (conversations privées). */
+  async setMyCommands(commands: { command: string; description: string }[]): Promise<void> {
+    await this.api.setMyCommands(commands, { scope: { type: "all_private_chats" } });
+  }
 }

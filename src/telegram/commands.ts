@@ -12,7 +12,29 @@ import type { Services } from "../services/services.js";
 import { buildReport } from "../workers/report.js";
 import { fmtNum, untrusted } from "./format.js";
 
-export type IncomingMessage = { updateId: number; chatId: string; userId: string; text: string };
+export type IncomingMessage = { updateId: number; chatId: string; userId: string; text: string; chatType?: string };
+
+/** Menu Telegram (setMyCommands) : mêmes commandes que l'aide. */
+export const BOT_COMMANDS: { command: string; description: string }[] = [
+  { command: "help", description: "Aide et syntaxe des commandes" },
+  { command: "status", description: "Mode, pause, signer, santé des composants" },
+  { command: "balance", description: "Solde (cash, réservé, disponible)" },
+  { command: "positions", description: "Positions" },
+  { command: "orders", description: "Derniers ordres (/orders active)" },
+  { command: "fills", description: "Dernières exécutions" },
+  { command: "search", description: "Rechercher des marchés : /search texte" },
+  { command: "market", description: "Détail : /market market_id" },
+  { command: "price", description: "Prix : /price market_id yes|no" },
+  { command: "book", description: "Carnet : /book market_id yes|no" },
+  { command: "order", description: "Ordre LIMIT (confirmation requise)" },
+  { command: "cancel", description: "Annuler un ordre" },
+  { command: "pause", description: "Bloquer les nouveaux ordres (n'annule rien)" },
+  { command: "resume", description: "Reprendre le trading" },
+  { command: "cancel_all", description: "Annuler tous les ordres actifs (confirmation)" },
+  { command: "risk", description: "Limites de risque actives" },
+  { command: "report", description: "Rapport immédiat" },
+  { command: "mode", description: "Changer de mode (confirmation)" }
+];
 
 export const HELP = [
   "DTrader - commandes (format strict) :",
@@ -23,6 +45,8 @@ export const HELP = [
   "/fills - dernières exécutions",
   "/search <texte> - rechercher des marchés",
   "/market <market_id> - détail d'un marché",
+  "/price <market_id> <outcome:0|1|yes|no> - meilleur bid/ask, midpoint, spread, dernier échange",
+  "/book <market_id> <outcome:0|1|yes|no> - carnet (5 niveaux de chaque côté)",
   "/order <market_id> <outcome:0|1|yes|no> <buy|sell> <prix> <quantité> <strategy_id> - prépare un ordre LIMITE (confirmation requise)",
   "/confirm <code> - confirme une action préparée",
   "/cancel <order_uuid|order_id|client_order_id> - annule un ordre",
@@ -49,8 +73,9 @@ export class TelegramCommands {
     }
   ) {}
 
-  isAuthorized(m: { chatId: string; userId: string }): boolean {
-    return this.deps.allowedUserIds.includes(m.userId) && this.deps.allowedChatIds.includes(m.chatId);
+  /** Utilisateur ET chat autorisés, et conversation privée uniquement (aucun groupe, canal ou forum). */
+  isAuthorized(m: { chatId: string; userId: string; chatType?: string }): boolean {
+    return m.chatType === "private" && this.deps.allowedUserIds.includes(m.userId) && this.deps.allowedChatIds.includes(m.chatId);
   }
 
   private actor(m: IncomingMessage): Actor {
@@ -60,7 +85,7 @@ export class TelegramCommands {
   /** Retourne le texte de réponse (ou null si le message doit être ignoré). */
   async handle(m: IncomingMessage): Promise<string | null> {
     if (!this.isAuthorized(m)) {
-      await audit(this.deps.db, { actor: `telegram:${m.userId}`, action: "telegram.unauthorized", details: { chat_id: m.chatId } });
+      await audit(this.deps.db, { actor: `telegram:${m.userId}`, action: "telegram.unauthorized", details: { chat_id: m.chatId, chat_type: m.chatType ?? null } });
       return null; // aucune réponse à un inconnu
     }
     const text = m.text.trim();
@@ -138,6 +163,29 @@ export class TelegramCommands {
           mk.url ? `URL : ${mk.url}` : ""
         ].filter(Boolean).join("\n");
       }
+      case "price": {
+        const o = await this.resolveOutcome(args, "/price");
+        if (typeof o === "string") return o;
+        const p = await s.markets.getPrice({ asset_id: o.assetId });
+        return [
+          `[${o.marketId}] ${untrusted(o.question, 120)} — « ${untrusted(o.label, 30)} »`,
+          `Bid ${fmtNum(p.best_bid)} | Ask ${fmtNum(p.best_ask)} | Mid ${fmtNum(p.midpoint)} | Spread ${fmtNum(p.spread)}`,
+          `Dernier échange ${fmtNum(p.last_trade_price)}${p.last_trade_side ? ` (${p.last_trade_side})` : ""}`,
+          `Carnet ${p.as_of ? `@ ${p.as_of}` : "horodatage inconnu"}${p.stale ? " (PÉRIMÉ)" : ""}`
+        ].join("\n");
+      }
+      case "book": {
+        const o = await this.resolveOutcome(args, "/book");
+        if (typeof o === "string") return o;
+        const b = await s.markets.getBook({ asset_id: o.assetId }, 5);
+        const lv = (l: { price: string; size: string }[]) => (l.length ? l.map((x) => `${x.price} × ${x.size}`).join("\n") : "(vide)");
+        return [
+          `[${o.marketId}] « ${untrusted(o.label, 30)} » | tick ${fmtNum(b.tick_size)} | min ${fmtNum(b.min_order_size)} parts`,
+          `ASKS (vente) :\n${lv([...b.asks].reverse())}`,
+          `BIDS (achat) :\n${lv(b.bids)}`,
+          `Spread ${fmtNum(b.spread)} | ${b.as_of ? `@ ${b.as_of}` : "horodatage inconnu"}${b.stale ? " (PÉRIMÉ)" : ""}`
+        ].join("\n");
+      }
       case "order":
         return this.prepareOrder(m, args);
       case "confirm":
@@ -184,6 +232,18 @@ export class TelegramCommands {
     }
   }
 
+  /** « <market_id> <0|1|yes|no> » -> issue du marché (asset_id vérifié par la lecture du marché). */
+  private async resolveOutcome(args: string, usage: string): Promise<string | { marketId: string; assetId: string; label: string; question: string; discoveryRef: string }> {
+    const parts = args.split(/\s+/).filter(Boolean);
+    if (parts.length !== 2 || !/^\d{1,30}$/.test(parts[0]!)) return `Usage : ${usage} <market_id> <outcome:0|1|yes|no>`;
+    const [marketId, outcomeArg] = parts as [string, string];
+    const r = await this.deps.services.markets.getMarket(this.deps.principal.id, marketId);
+    const idx = outcomeArg === "yes" ? 0 : outcomeArg === "no" ? 1 : /^\d$/.test(outcomeArg) ? Number(outcomeArg) : -1;
+    const outcome = r.market.outcomes[idx];
+    if (!outcome?.asset_id) return "Outcome invalide ou identifiant de trading indisponible pour ce marché.";
+    return { marketId, assetId: outcome.asset_id, label: outcome.label, question: r.market.question ?? "", discoveryRef: r.discovery_ref };
+  }
+
   private accountArg(args: string): "paper" | "live" | undefined {
     return args === "paper" || args === "live" ? args : undefined;
   }
@@ -192,18 +252,14 @@ export class TelegramCommands {
     const parts = args.split(/\s+/);
     if (parts.length !== 6) return "Usage : /order <market_id> <outcome:0|1|yes|no> <buy|sell> <prix> <quantité> <strategy_id>";
     const [marketId, outcomeArg, side, price, qty, strategy] = parts as [string, string, string, string, string, string];
-    if (!/^\d{1,30}$/.test(marketId)) return "market_id invalide";
     if (side !== "buy" && side !== "sell") return "side : buy ou sell";
-    const r = await this.deps.services.markets.getMarket(this.deps.principal.id, marketId);
-    const outcomes = r.market.outcomes;
-    const idx = outcomeArg === "yes" ? 0 : outcomeArg === "no" ? 1 : /^\d$/.test(outcomeArg) ? Number(outcomeArg) : -1;
-    const outcome = outcomes[idx];
-    if (!outcome?.asset_id) return "Outcome invalide ou identifiant de trading indisponible pour ce marché.";
+    const o = await this.resolveOutcome(`${marketId} ${outcomeArg}`, "/order");
+    if (typeof o === "string") return o;
     const input: PlaceOrderInput = PlaceOrderSchema.parse({
       client_order_id: `tg-${String(m.updateId).padStart(12, "0")}`,
       market_id: marketId,
-      asset_id: outcome.asset_id,
-      discovery_ref: r.discovery_ref,
+      asset_id: o.assetId,
+      discovery_ref: o.discoveryRef,
       side,
       limit_price: price,
       quantity: qty,
@@ -214,7 +270,7 @@ export class TelegramCommands {
     return this.createPending(
       m,
       { type: "order", input },
-      `Ordre LIMITE ${side.toUpperCase()} ${qty} × « ${untrusted(outcome.label, 30)} » @ ${price} (≈ ${notional} pUSD)\nMarché [${marketId}] ${untrusted(r.market.question, 150)}\n${outcome.asset_type} ${outcome.asset_id}`
+      `Ordre LIMITE ${side.toUpperCase()} ${qty} × « ${untrusted(o.label, 30)} » @ ${price} (≈ ${notional} pUSD)\nMarché [${marketId}] ${untrusted(o.question, 150)}\nasset_id ${o.assetId}`
     );
   }
 

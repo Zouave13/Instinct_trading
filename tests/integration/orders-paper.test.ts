@@ -219,6 +219,23 @@ describe("ordres paper : idempotence, provenance, risque", () => {
     expect((await post(orderBody(ref))).statusCode).toBe(201);
   });
 
+  it("decision_valid_until : décision échue refusée sans enregistrement ; rejeu d'un ordre déjà reçu toujours servi", async () => {
+    const ref = await discover(h, token);
+    const past = new Date(Date.now() - 1000).toISOString();
+    const expired = await post(orderBody(ref, { client_order_id: "cid-expired-001", decision_valid_until: past }));
+    expect(expired.statusCode).toBe(422);
+    expect(expired.json().error.code).toBe("decision_expiree");
+    const none = await h.db.query("SELECT COUNT(*)::int AS n FROM orders WHERE client_order_id = 'cid-expired-001'");
+    expect(none.rows[0].n).toBe(0);
+    // Accepté tant que valide ; le rejeu après l'échéance renvoie le même ordre (le champ est hors hash).
+    const body = orderBody(ref, { client_order_id: "cid-valid-0001", decision_valid_until: new Date(Date.now() + 60_000).toISOString() });
+    const ok = await post(body);
+    expect(ok.statusCode).toBe(201);
+    const replay = await post({ ...body, decision_valid_until: past });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().order.order_uuid).toBe(ok.json().order.order_uuid);
+  });
+
   it("rejeu d'un ordre rejeté : même erreur, même opération", async () => {
     const ref = await discover(h, token);
     const body = orderBody(ref, { client_order_id: "cid-rejected-01", strategy_id: "inconnue" });

@@ -10,6 +10,7 @@ export const ERROR_CODES = {
   asset_invalide: { status: 400, retryable: false },
   asset_non_decouvert: { status: 422, retryable: false },
   discovery_expiree: { status: 422, retryable: false },
+  decision_expiree: { status: 422, retryable: false },
   marche_non_autorise: { status: 403, retryable: false },
   marche_ferme: { status: 409, retryable: false },
   fonds_insuffisants: { status: 422, retryable: false },

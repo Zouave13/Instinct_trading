@@ -41,7 +41,7 @@ export function buildServices(deps: { db: Db; config: AppConfig; logger: Logger;
     notifier,
     liveGate,
     markets: new MarketService(db, marketData, config.DISCOVERY_TTL_SECONDS),
-    accounts: new AccountService(db, marketData, trading),
+    accounts: new AccountService(db, marketData, trading, config.POLYMARKET_WALLET_ADDRESS ?? null),
     orders,
     admin: new AdminService({ db, notifier, liveGate, trading }),
     marketData,
@@ -53,6 +53,16 @@ export function buildServices(deps: { db: Db; config: AppConfig; logger: Logger;
         "SELECT component, status, details, updated_at FROM component_health ORDER BY component"
       );
       const unknownOrders = await db.query<{ n: string }>("SELECT COUNT(*) AS n FROM orders WHERE state = 'unknown'");
+      const gate = await liveGate.evaluate();
+      const lim = cfg.config;
+      const limitsReady = lim.allowed_strategies.length > 0 && lim.whitelist.market_ids.length + lim.whitelist.event_ids.length > 0;
+      // Soumission réelle possible seulement si TOUT est réuni ; chaque raison manquante est listée.
+      const liveBlockers = [
+        ...(sys.mode !== "live" ? [`mode global = ${sys.mode}`] : []),
+        ...(sys.paused ? ["trading en pause"] : []),
+        ...(limitsReady ? [] : ["stratégies autorisées ou whitelist vides"]),
+        ...gate.blocking_reasons
+      ];
       return {
         service: "dtrader",
         version: SERVICE_VERSION,
@@ -63,6 +73,26 @@ export function buildServices(deps: { db: Db; config: AppConfig; logger: Logger;
         risk_config_version: cfg.version,
         trading_configured: trading !== null,
         signer_kind: trading?.signerKind ?? null,
+        polymarket: {
+          wallet_address: trading?.walletAddress ?? config.POLYMARKET_WALLET_ADDRESS ?? null,
+          signer_address: trading?.signerAddress ?? null,
+          wallet_type: trading?.walletType ?? null,
+          signer_configured: trading !== null,
+          session_key_expires_at: config.POLYMARKET_SESSION_KEY_EXPIRES_AT ?? null
+        },
+        limits: {
+          allowed_strategies: lim.allowed_strategies.length,
+          whitelisted_markets: lim.whitelist.market_ids.length,
+          whitelisted_events: lim.whitelist.event_ids.length,
+          orders_possible: limitsReady
+        },
+        live_submission: {
+          enabled: liveBlockers.length === 0,
+          buy_allowed: liveBlockers.length === 0 && gate.buy_allowed,
+          sell_allowed: liveBlockers.length === 0 && gate.sell_allowed,
+          blocking_reasons: liveBlockers,
+          warnings: gate.warnings
+        },
         unknown_orders: Number(unknownOrders.rows[0]!.n),
         telegram_mode: config.TELEGRAM_MODE,
         callbacks_enabled: Boolean(config.CALLBACK_URL),

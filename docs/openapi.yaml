@@ -982,7 +982,7 @@ components:
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     Unprocessable:
       description: |
-        Refus métier : `asset_non_decouvert`, `discovery_expiree`, `fonds_insuffisants`, `allowance_insuffisante`,
+        Refus métier : `asset_non_decouvert`, `discovery_expiree`, `decision_expiree`, `fonds_insuffisants`, `allowance_insuffisante`,
         `position_insuffisante`, `limite_depassee`, `prix_invalide`, `quantite_invalide`.
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     Locked:
@@ -1017,7 +1017,7 @@ components:
         incertaine (réconciliation par hash, jamais de resoumission) ; rejected/cancelled/expired/filled terminaux.
     ErrorCode:
       type: string
-      enum: [auth_invalide, acces_interdit, requete_invalide, token_invalide, asset_invalide, asset_non_decouvert, discovery_expiree, marche_non_autorise, marche_ferme, fonds_insuffisants, allowance_insuffisante, position_insuffisante, limite_depassee, prix_invalide, quantite_invalide, donnees_perimees, trading_suspendu, idempotence_conflict, ordre_introuvable, marche_introuvable, etat_incompatible, restriction_geographique, upstream_indisponible, soumission_indeterminee, rate_limited, erreur_interne]
+      enum: [auth_invalide, acces_interdit, requete_invalide, token_invalide, asset_invalide, asset_non_decouvert, discovery_expiree, decision_expiree, marche_non_autorise, marche_ferme, fonds_insuffisants, allowance_insuffisante, position_insuffisante, limite_depassee, prix_invalide, quantite_invalide, donnees_perimees, trading_suspendu, idempotence_conflict, ordre_introuvable, marche_introuvable, etat_incompatible, restriction_geographique, upstream_indisponible, soumission_indeterminee, rate_limited, erreur_interne]
     Error:
       type: object
       required: [error]
@@ -1151,6 +1151,13 @@ components:
         post_only: { type: boolean, default: false }
         strategy_id: { type: string, minLength: 1, maxLength: 64, description: Doit figurer dans allowed_strategies. }
         decision_id: { type: string, minLength: 1, maxLength: 128 }
+        decision_valid_until:
+          type: string
+          format: date-time
+          description: |
+            Facultatif. Échéance de la décision : passée cette date, l'ordre est refusé (422 decision_expiree)
+            sans être enregistré ni soumis. Un rejeu d'un ordre déjà reçu renvoie son état courant. Exclu du hash
+            d'idempotence. Sans ce champ, la fraîcheur est bornée par la validité du discovery_ref (15 min).
     PlaceOrderResponse:
       type: object
       required: [order, idempotent_replay, request_id]

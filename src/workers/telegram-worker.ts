@@ -25,7 +25,7 @@ export class TelegramWorker {
       [max]
     );
     for (const r of rows) {
-      const msg = r.payload.message as { chat?: { id?: unknown }; from?: { id?: unknown }; text?: unknown } | undefined;
+      const msg = r.payload.message as { chat?: { id?: unknown; type?: unknown }; from?: { id?: unknown }; text?: unknown } | undefined;
       const chatId = msg?.chat?.id;
       const userId = msg?.from?.id;
       const text = msg?.text;
@@ -34,7 +34,8 @@ export class TelegramWorker {
         continue;
       }
       try {
-        const reply = await this.deps.commands.handle({ updateId: Number(r.update_id), chatId: String(chatId), userId: String(userId), text: text.slice(0, 1000) });
+        const chatType = typeof msg?.chat?.type === "string" ? msg.chat.type : undefined;
+        const reply = await this.deps.commands.handle({ updateId: Number(r.update_id), chatId: String(chatId), userId: String(userId), text: text.slice(0, 1000), chatType });
         if (reply === null) {
           await db.query("UPDATE telegram_updates SET status = 'ignored', processed_at = now() WHERE update_id = $1", [r.update_id]);
           continue;
@@ -70,12 +71,16 @@ export class TelegramWorker {
         sent++;
       } catch (err) {
         const attempts = m.attempts + 1;
+        // 429 Telegram : respecter retry_after (borné) ; sinon backoff exponentiel avec gigue.
+        const retryAfter = Number((err as { parameters?: { retry_after?: unknown } })?.parameters?.retry_after);
+        const delay = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(3600, retryAfter + 1) : Math.min(600, 5 * 2 ** attempts) * (0.8 + Math.random() * 0.4);
         await db.query(
           `UPDATE telegram_outbox SET attempts = $2, last_error = $3, status = CASE WHEN $2 >= 8 THEN 'failed' ELSE 'pending' END,
-                  next_attempt_at = now() + make_interval(secs => LEAST(600, 5 * power(2, $2)))
+                  next_attempt_at = now() + make_interval(secs => $4::double precision)
             WHERE id = $1`,
-          [m.id, attempts, err instanceof Error ? err.name : "erreur"]
+          [m.id, attempts, err instanceof Error ? err.name : "erreur", delay]
         );
+        if (Number.isFinite(retryAfter) && retryAfter > 0) break; // limite de débit : ne pas insister dans ce lot
       }
     }
     return sent;

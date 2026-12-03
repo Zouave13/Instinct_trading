@@ -52,7 +52,9 @@ export const PlaceOrderSchema = z
     expires_at: z.iso.datetime({ offset: true }).optional(),
     post_only: z.boolean().default(false),
     strategy_id: z.string().min(1).max(64).regex(idRe),
-    decision_id: z.string().min(1).max(128).regex(idRe)
+    decision_id: z.string().min(1).max(128).regex(idRe),
+    // Échéance de la décision d'Instinct : au-delà, l'intention n'est plus exécutée (exclue du hash d'idempotence).
+    decision_valid_until: z.iso.datetime({ offset: true }).optional()
   })
   .strict();
 export type PlaceOrderInput = z.infer<typeof PlaceOrderSchema>;
@@ -67,7 +69,7 @@ export const CancelSchema = z
 
 export type PlaceResult = { status: 200 | 201 | 202; body: { order: PresentedOrder; idempotent_replay: boolean; warning?: { code: ErrorCode; message: string } } };
 
-/** Hash métier canonique : discovery_ref et asset_type (simple assertion) en sont exclus. */
+/** Hash métier canonique : discovery_ref, asset_type (simple assertion) et decision_valid_until en sont exclus. */
 export function canonicalPayloadHash(i: PlaceOrderInput): string {
   const canonical = {
     v: 1,
@@ -154,6 +156,11 @@ export class OrderService {
     // 1) Rejeu idempotent (avant tout contrôle d'état : un ordre existant reste consultable).
     const existing = await this.findByClientId(this.db, accountId, input.client_order_id);
     if (existing) return this.replay(actor, existing, hash);
+    // Une décision échue n'est jamais exécutée (refus avant toute persistance ; un rejeu d'un ordre déjà reçu
+    // renvoie au contraire son état courant, ci-dessus).
+    if (input.decision_valid_until && Date.parse(input.decision_valid_until) <= Date.now()) {
+      throw new DTraderError("decision_expiree", `Décision expirée depuis ${new Date(input.decision_valid_until).toISOString()} : ordre non soumis`);
+    }
     if (sys.paused) throw new DTraderError("trading_suspendu", `Trading en pause${sys.pausedReason ? ` : ${sys.pausedReason}` : ""}`);
 
     // 2) Persistance de l'intention (état received). Un seul gagnant en cas de requêtes concurrentes.

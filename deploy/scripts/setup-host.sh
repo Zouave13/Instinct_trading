@@ -4,9 +4,12 @@
 #  - Docker Engine + plugins Compose/Buildx depuis le dépôt OFFICIEL Docker, clé de signature vérifiée par
 #    son empreinte avant tout usage ; Docker déjà installé : rien n'est réinstallé ;
 #  - utilisateur de service « dtrader » ajouté au groupe docker (s'il existe) ;
-#  - swap facultatif : --swap 2G (aucun swap créé sans cette option ; aucun swap existant modifié).
-# Ne modifie ni SSH, ni le pare-feu (étapes avec point de contrôle, docs/deploiement.md), ni d'autres services.
-# Usage : sudo deploy/scripts/setup-host.sh [--swap 2G]
+#  - swap facultatif : --swap 2G (aucun swap créé sans cette option ; aucun swap existant modifié) ;
+#  - pare-feu facultatif : --firewall (ufw : ports SSH effectifs de sshd AUTORISÉS EN PREMIER, puis 80/tcp,
+#    443/tcp, 443/udp ; entrant refusé par défaut ; les connexions établies ne sont pas coupées) ;
+#  - commande /usr/local/bin/dtr : exécute une commande en tant que dtrader dans le dossier deploy/.
+# Ne modifie pas la configuration SSH ni d'autres services.
+# Usage : sudo deploy/scripts/setup-host.sh [--swap 2G] [--firewall]
 set -euo pipefail
 
 # Empreinte publiée de la clé « Docker Release (CE deb) » (vérifiée le 2026-12-03).
@@ -15,9 +18,11 @@ KEYRING=/etc/apt/keyrings/docker.asc
 SOURCES=/etc/apt/sources.list.d/docker.list
 
 swap_size=""
+firewall=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --swap) swap_size="${2:?taille requise, ex. 2G}"; shift 2 ;;
+    --firewall) firewall=1; shift ;;
     *) echo "Option inconnue : $1" >&2; exit 2 ;;
   esac
 done
@@ -84,4 +89,31 @@ else
   echo "Aucun swap (option --swap non demandée)"
 fi
 
-echo "== Terminé. SSH et pare-feu non modifiés."
+echo "== Commande dtr"
+deploy_dir="$(cd "$(dirname "$0")/.." && pwd)"
+{
+  echo '#!/bin/sh'
+  echo "# Exécute une commande en tant que dtrader dans ${deploy_dir} (installé par setup-host.sh)."
+  echo "exec sudo -u dtrader -H sh -c 'cd ${deploy_dir} && exec \"\$@\"' dtr \"\$@\""
+} > /usr/local/bin/dtr
+chmod 0755 /usr/local/bin/dtr
+echo "dtr -> ${deploy_dir}"
+
+echo "== Pare-feu"
+if [ "$firewall" = "1" ]; then
+  command -v ufw >/dev/null 2>&1 || apt-get install -y -qq ufw >/dev/null
+  ssh_ports="$(sshd -T 2>/dev/null | awk '/^port /{print $2}' | sort -u)"
+  [ -n "$ssh_ports" ] || ssh_ports=22
+  for p in $ssh_ports; do ufw allow "${p}/tcp" comment 'ssh' >/dev/null; done
+  ufw allow 80/tcp comment 'http (ACME, redirection)' >/dev/null
+  ufw allow 443/tcp comment 'https' >/dev/null
+  ufw allow 443/udp comment 'https (HTTP/3)' >/dev/null
+  ufw default deny incoming >/dev/null
+  ufw default allow outgoing >/dev/null
+  ufw --force enable >/dev/null
+  echo "ufw actif : SSH ($(echo "$ssh_ports" | xargs)), 80/tcp, 443/tcp, 443/udp autorisés ; reste refusé"
+else
+  echo "Pare-feu non modifié (option --firewall non demandée)"
+fi
+
+echo "== Terminé. Configuration SSH non modifiée."

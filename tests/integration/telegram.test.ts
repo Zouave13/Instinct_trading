@@ -89,13 +89,25 @@ describe("Telegram", () => {
   it("utilisateur non autorisé ou chat non autorisé -> ignoré sans réponse, audité", async () => {
     await hook(update(20, "/status", 999, 111));
     await hook(update(21, "/status", 111, 555));
+    // Utilisateur autorisé mais dans un groupe (même ID de chat) : refusé, seule la conversation privée compte.
+    const group = update(22, "/status");
+    await hook({ ...group, message: { ...group.message, chat: { id: 111, type: "group" } } });
     await worker.processUpdates();
     await worker.sendOutbox();
     expect(tg.sent).toHaveLength(0);
     const { rows } = await h.db.query("SELECT status FROM telegram_updates ORDER BY update_id");
-    expect(rows.map((r) => r.status)).toEqual(["ignored", "ignored"]);
+    expect(rows.map((r) => r.status)).toEqual(["ignored", "ignored", "ignored"]);
     const a = await h.db.query("SELECT COUNT(*)::int AS n FROM audit_log WHERE action = 'telegram.unauthorized'");
-    expect(a.rows[0].n).toBe(2);
+    expect(a.rows[0].n).toBe(3);
+  });
+
+  it("/price et /book : lecture du carnet de l'issue choisie", async () => {
+    const price = await roundtrip("/price 500 yes", 40);
+    expect(price).toMatch(/Bid .* \| Ask .* \| Mid .* \| Spread/);
+    const book = await roundtrip("/book 500 no", 41);
+    expect(book).toMatch(/ASKS \(vente\)/);
+    expect(book).toMatch(/BIDS \(achat\)/);
+    expect(await roundtrip("/price 500", 42)).toMatch(/Usage : \/price/);
   });
 
   it("texte libre refusé ; /order exige une confirmation et passe par le même moteur", async () => {

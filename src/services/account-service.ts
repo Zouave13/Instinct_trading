@@ -29,15 +29,22 @@ export class AccountService {
   constructor(
     private readonly db: Db,
     private readonly market: MarketDataPort,
-    private readonly trading: TradingPort | null
+    private readonly trading: TradingPort | null,
+    /** Adresse du wallet configurée (lecture publique des positions possible même sans signer). */
+    private readonly configuredWallet: string | null = null
   ) {}
+
+  private get liveWallet(): string | null {
+    return this.trading?.walletAddress ?? this.configuredWallet;
+  }
 
   async resolveAccount(sel: AccountSelector): Promise<{ kind: "paper" | "live"; id: string | null }> {
     if (sel === "paper") return { kind: "paper", id: "paper:default" };
-    if (sel === "live") return { kind: "live", id: this.trading ? `live:${this.trading.walletAddress.toLowerCase()}` : null };
+    const liveId = this.liveWallet ? `live:${this.liveWallet.toLowerCase()}` : null;
+    if (sel === "live") return { kind: "live", id: liveId };
     const sys = await getSystemState(this.db);
     if (sys.mode === "paper") return { kind: "paper", id: "paper:default" };
-    return { kind: "live", id: this.trading ? `live:${this.trading.walletAddress.toLowerCase()}` : null };
+    return { kind: "live", id: liveId };
   }
 
   private async reserved(accountId: string) {
@@ -71,8 +78,9 @@ export class AccountService {
       };
     }
     if (!this.trading || !acc.id) {
+      // Le cash pUSD n'est lisible que par un client authentifié (signer) : jamais de valeur inventée.
       return {
-        account_id: null,
+        account_id: acc.id,
         account_kind: "live",
         simulated: false,
         currency: "pUSD",
@@ -84,7 +92,7 @@ export class AccountService {
         as_of: null,
         stale: true,
         status: "unavailable",
-        reason: "wallet_non_configure"
+        reason: acc.id ? "signer_non_configure" : "wallet_non_configure"
       };
     }
     const r = await this.reserved(acc.id);
@@ -179,11 +187,13 @@ export class AccountService {
         })
       };
     }
-    if (!this.trading || !acc.id) {
+    const wallet = this.liveWallet;
+    if (!wallet || !acc.id) {
       return { account_id: null, account_kind: "live", simulated: false, source: null, as_of: null, stale: true, status: "unavailable", reason: "wallet_non_configure", positions: [] };
     }
     try {
-      const list = await this.market.getPositions(this.trading.walletAddress);
+      // Lecture publique (Data API v2) du wallet configuré : possible avec ou sans signer.
+      const list = await this.market.getPositions(wallet);
       const meta = await this.meta(list.map((p) => p.asset_id));
       return {
         account_id: acc.id,

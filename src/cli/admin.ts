@@ -1,0 +1,84 @@
+import { randomUUID } from "node:crypto";
+import { bootstrap } from "../bootstrap.js";
+import { DTraderError } from "../domain/errors.js";
+import { createPrincipal, findPrincipalByName } from "../security/principals.js";
+import type { Principal } from "../security/principals.js";
+import type { Actor } from "../services/order-service.js";
+
+/**
+ * Administration locale par SSH (aucun token admin à créer, stocker ou coller) : mêmes services et mêmes
+ * contrôles que l'API /v1/admin, avec un principal interne « cli-admin » sans token HTTP.
+ *   status | live-gate | risk-get | risk-set [commentaire] (JSON sur l'entrée standard)
+ *   mode <read_only|paper|live> [--confirm ACTIVER-LIVE] | pause [raison] | resume | resolve-unknown <order_uuid>
+ * Exemple : dtr docker compose exec -T api node dist/cli/admin.js risk-set "limites initiales" < risk.json
+ */
+async function cliPrincipal(db: Parameters<typeof findPrincipalByName>[0]): Promise<Principal> {
+  const existing = await findPrincipalByName(db, "cli-admin");
+  if (existing) return existing;
+  return (await createPrincipal(db, { name: "cli-admin", kind: "operator", scopes: ["read", "cancel", "admin"], withToken: false })).principal;
+}
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(c as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+const [cmd, ...rest] = process.argv.slice(2);
+// Sortie standard réservée au JSON de résultat : seuls les journaux d'erreur sont émis.
+process.env.LOG_LEVEL = "error";
+const rt = await bootstrap("cli");
+try {
+  const s = rt.services;
+  const actor: Actor = { principal: await cliPrincipal(rt.db), channel: "api", requestId: `cli_${randomUUID()}`, label: "cli-admin" };
+  let out: unknown;
+  switch (cmd) {
+    case "status":
+      out = await s.status();
+      break;
+    case "live-gate":
+      out = await s.liveGate.evaluate(true);
+      break;
+    case "risk-get":
+      out = await s.admin.getRiskConfig();
+      break;
+    case "risk-set": {
+      const raw = await readStdin();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new DTraderError("requete_invalide", "JSON invalide sur l'entrée standard");
+      }
+      const config = parsed && typeof parsed === "object" && "config" in parsed ? (parsed as { config: unknown }).config : parsed;
+      out = { ...(await s.admin.setRiskConfig(actor, config, rest.join(" ") || null)), active: await s.admin.getRiskConfig() };
+      break;
+    }
+    case "mode": {
+      const mode = rest[0];
+      if (mode !== "read_only" && mode !== "paper" && mode !== "live") throw new DTraderError("requete_invalide", "mode : read_only | paper | live");
+      const i = rest.indexOf("--confirm");
+      out = await s.admin.setMode(actor, mode, i >= 0 ? rest[i + 1] : undefined);
+      break;
+    }
+    case "pause":
+      out = await s.admin.pause(actor, rest.join(" ") || "pause (cli)");
+      break;
+    case "resume":
+      out = await s.admin.resume(actor);
+      break;
+    case "resolve-unknown":
+      if (!rest[0]) throw new DTraderError("requete_invalide", "order_uuid requis");
+      out = await s.admin.resolveUnknownAsAbsent(actor, rest[0]);
+      break;
+    default:
+      throw new DTraderError("requete_invalide", "commande : status | live-gate | risk-get | risk-set | mode | pause | resume | resolve-unknown");
+  }
+  console.log(JSON.stringify(out, null, 2));
+} catch (err) {
+  if (err instanceof DTraderError) console.error(JSON.stringify({ error: err.code, message: err.message, details: err.details ?? null }));
+  else console.error(err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
+} finally {
+  await rt.db.end();
+}
