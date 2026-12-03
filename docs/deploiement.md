@@ -1,0 +1,344 @@
+# Déploiement de DTrader sur le serveur Hetzner
+
+> **État** : cette procédure a été exécutée **en conteneurs locaux**, dans l'environnement de développement :
+> - pile complète, migrations, Caddy avec une CA interne, sauvegarde, restauration ;
+> - utilisateur de service non-root et permissions des secrets.
+>
+> Elle n'a **pas encore été exécutée sur le serveur réel**. Le certificat Let's Encrypt n'a pas été testé : il faut un vrai domaine.
+
+Principes :
+- **ne rien écraser** : DTrader est un projet Compose isolé (`name: dtrader`), dans son propre dossier, avec ses propres réseaux et volumes ;
+- **aucun redémarrage d'un service existant** ;
+- l'API n'écoute que sur `127.0.0.1:18080` ; seul Caddy, s'il est activé, publie 80/443 ;
+- PostgreSQL n'est exposé sur **aucun** port.
+
+## 0. Inventaire du serveur (lecture seule, avant toute modification)
+
+Depuis un poste qui possède une copie du dépôt :
+
+```bash
+scp deploy/scripts/preflight.sh <admin>@<serveur>:/tmp/dtrader-preflight.sh
+```
+
+```bash
+ssh -t <admin>@<serveur> 'sudo bash /tmp/dtrader-preflight.sh; rm -f /tmp/dtrader-preflight.sh'
+```
+
+Le script ne modifie rien. Il affiche :
+- l'OS, l'architecture, les ressources et la synchronisation NTP ;
+- la **localisation réelle**, d'après les métadonnées Hetzner Cloud, ou un renvoi vers la console Robot pour un serveur dédié ;
+- le résultat geoblock Polymarket vu du serveur, IP masquée ;
+- les conteneurs et projets Compose existants ;
+- les ports occupés, le pare-feu, la configuration SSH et les outils présents.
+
+À vérifier avant de continuer :
+
+| Point | Pourquoi |
+| --- | --- |
+| Localisation | Hetzner n'a, à notre connaissance, aucun datacenter en **Norvège** (Allemagne : FSN1/NBG1 ; Finlande : HEL1 ; États-Unis : ASH/HIL ; Singapour : SIN). Une annonce « Norvège » doit être confirmée. Le serveur **ne doit pas** être déplacé pour contourner une restriction. |
+| Geoblock | `blocked: true` ⇒ le live est impossible. **`DE` est en close-only** selon la documentation Polymarket du 2026-12-03 : achats impossibles. Un résultat favorable **ne prouve pas** l'éligibilité de l'utilisateur. |
+| Ports 80/443 | libres ⇒ profil `caddy` ; occupés ⇒ passer par le reverse proxy existant (§6.b) |
+| Architecture | amd64 ou arm64 : les images épinglées sont multi-architecture ; l'image applicative est construite sur place |
+| Ressources | conseillé : 1 Go de RAM libre et 5 Go de disque pour DTrader |
+
+## 1. Prérequis (seulement s'ils sont absents)
+
+Docker Engine et le plugin Compose v2, depuis le dépôt officiel Docker. Si Docker est **déjà** installé, ne pas le réinstaller : vérifier `docker compose version` (v2 requis).
+
+```bash
+sudo apt-get update && sudo apt-get install -y git age openssl curl jq rsync
+```
+
+## 2. Utilisateur de service et code
+
+Accès SSH : par clé uniquement. Vérifier `PasswordAuthentication no` et `PermitRootLogin no` (ou `prohibit-password`), ainsi qu'un utilisateur administrateur avec `sudo`. Ne modifier `sshd` qu'en gardant une session ouverte, pour éviter de se verrouiller dehors.
+
+```bash
+sudo useradd --system --create-home --home-dir /opt/dtrader --shell /usr/sbin/nologin dtrader
+```
+
+```bash
+sudo usermod -aG docker dtrader
+```
+
+> L'appartenance au groupe `docker` équivaut à un accès root sur l'hôte. Réserver ce compte à DTrader et ne jamais y autoriser de connexion SSH.
+
+Fonction d'aide, à ajouter au `~/.bashrc` de l'administrateur. Toutes les commandes suivantes l'utilisent :
+
+```bash
+dtr() { sudo -u dtrader -H bash -c 'cd /opt/dtrader/Instinct_trading/deploy && "$@"' _ "$@"; }
+```
+
+Clé de déploiement GitHub en **lecture seule** (nécessaire si le dépôt est privé) :
+
+```bash
+sudo -u dtrader -H ssh-keygen -t ed25519 -N "" -C dtrader-deploy -f /opt/dtrader/.ssh/github_deploy
+```
+
+```bash
+sudo -u dtrader -H cat /opt/dtrader/.ssh/github_deploy.pub
+```
+
+Ajouter cette clé **publique** dans GitHub → dépôt `Zouave13/Instinct_trading` → Settings → Deploy keys, **sans** cocher « Allow write access ». Puis :
+
+```bash
+sudo -u dtrader -H bash -c 'printf "Host github.com\n  IdentityFile ~/.ssh/github_deploy\n  IdentitiesOnly yes\n" > ~/.ssh/config && chmod 600 ~/.ssh/config'
+```
+
+```bash
+sudo -u dtrader -H git clone git@github.com:Zouave13/Instinct_trading.git /opt/dtrader/Instinct_trading
+```
+
+Le premier `git clone` demande de confirmer l'empreinte de github.com. La comparer avec celle publiée par GitHub (docs.github.com, « GitHub's SSH key fingerprints »).
+
+## 3. Configuration non secrète
+
+```bash
+dtr cp .env.example .env
+```
+
+```bash
+dtr chmod 600 .env
+```
+
+Éditer `/opt/dtrader/Instinct_trading/deploy/.env` (par exemple `sudo -u dtrader -H nano /opt/dtrader/Instinct_trading/deploy/.env`) :
+
+| Variable | Valeur |
+| --- | --- |
+| `DTRADER_DOMAIN`, `PUBLIC_BASE_URL` | domaine choisi (§5) |
+| `COMPOSE_PROFILES` | `caddy` si 80/443 sont libres, sinon vide |
+| `REPORT_TIMEZONE` | fuseau IANA explicite (`Europe/Oslo`…) ; vide = pas de rapport de midi |
+| `TELEGRAM_*` | laisser `TELEGRAM_MODE=disabled` jusqu'à `docs/telegram.md` |
+| `DTRADER_LIVE_ALLOWED` | `false` (voir `docs/activation-live.md`) |
+
+Une variable laissée vide (`NOM=`) est traitée comme absente. Les lignes `*_FILE` ne doivent être décommentées que lorsque le fichier secret correspondant est rempli.
+
+## 4. Secrets
+
+Génération des secrets techniques, sans aucun affichage. Le script crée **vides** les fichiers du token Telegram et de la clé du signer :
+
+```bash
+sudo bash -c 'cd /opt/dtrader/Instinct_trading/deploy && scripts/init-secrets.sh'
+```
+
+Résultat :
+- `deploy/secrets/` (700) appartient à `dtrader` ;
+- les fichiers (600) appartiennent à l'uid 10001, celui des conteneurs ;
+- l'utilisateur de service peut vérifier leur présence mais **pas** les lire.
+
+Saisie d'un secret fourni par un tiers (token du bot Telegram, plus tard la session key) : **au clavier, sur le serveur**, sans écho ni historique, jamais en argument de commande ni dans un chat :
+
+```bash
+sudo bash -c 'cd /opt/dtrader/Instinct_trading/deploy && scripts/set-secret.sh telegram_bot_token'
+```
+
+Les fichiers secrets sont exclus de Git (`.gitignore`) et de l'image Docker (`.dockerignore`). Le contrôle `npm run secrets:check` (CI) le vérifie.
+
+## 5. DNS et HTTPS
+
+1. Créer un enregistrement `A` (et `AAAA` si IPv6) `dtrader.<votre-domaine>` vers l'IP du serveur.
+2. Vérifier la résolution : `dig +short dtrader.<votre-domaine>`.
+3. Avec le profil `caddy`, le certificat Let's Encrypt est obtenu automatiquement au premier démarrage : le port 80 ou le port 443 doit être joignable depuis Internet. Certificats et clés restent dans le volume `dtrader_caddy_data`.
+
+Caddy n'expose que `/v1/*`, `/telegram/webhook`, `/health/live` et `/health/worker`. Tout le reste répond 404.
+- Taille de requête limitée à 1 Mo.
+- En-têtes de sécurité : HSTS, `nosniff`, `no-referrer`, `no-store`.
+- Le journal d'accès supprime `Authorization`, `X-Telegram-Bot-Api-Secret-Token` et les cookies.
+
+## 6. Exposition
+
+### a. Caddy de DTrader (ports 80/443 libres)
+
+Rien à faire de plus : `COMPOSE_PROFILES=caddy`.
+
+### b. Reverse proxy déjà présent sur l'hôte (ports 80/443 occupés)
+
+`COMPOSE_PROFILES=` (vide). Ajouter un site au proxy existant, **sans modifier les autres sites**, qui relaie seulement quatre chemins vers `127.0.0.1:18080`. Le proxy doit **remplacer** `X-Forwarded-For` par l'IP du client : la limite de débit s'en sert. Exemple nginx :
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name dtrader.<votre-domaine>;
+    # ssl_certificate / ssl_certificate_key : selon la configuration existante
+    client_max_body_size 1m;
+    access_log off;   # ou un format sans en-têtes ni query string
+    location ~ ^/(v1/|telegram/webhook$|health/live$|health/worker$) {
+        proxy_pass http://127.0.0.1:18080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 60s;
+        add_header Cache-Control "no-store" always;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+    }
+    location / { return 404; }
+}
+```
+
+Recharger le proxy (`nginx -t && systemctl reload nginx`) : c'est un rechargement, pas un redémarrage.
+
+## 7. Pare-feu
+
+Docker publie ses ports **en contournant ufw** : un port publié sur `0.0.0.0` est joignable même si ufw le bloque. DTrader ne publie que :
+- 80/443, et seulement avec le profil `caddy` ;
+- `127.0.0.1:18080`.
+
+Règles ufw minimales, si ufw est utilisé et pas encore configuré. Ne pas toucher aux règles existantes :
+
+```bash
+sudo ufw allow OpenSSH && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw allow 443/udp
+```
+
+Le pare-feu Hetzner Cloud (console) peut en plus limiter SSH aux IP de l'administrateur.
+
+## 8. Sauvegardes chiffrées (avant le premier déploiement)
+
+La clé **privée** age est générée et conservée **hors du serveur**, dans le gestionnaire de mots de passe ou sur un support hors ligne. Seule la clé **publique** va sur le serveur.
+
+Sur le poste de l'administrateur :
+
+```bash
+age-keygen -o dtrader-backup-identity.txt
+```
+
+La ligne `# public key: age1…` donne la clé publique. Sur le serveur :
+
+```bash
+sudo install -d -m 755 /etc/dtrader && echo 'age1<clé publique>' | sudo tee /etc/dtrader/backup-recipients.txt
+```
+
+Une copie hors serveur est conseillée : Hetzner Storage Box via `BACKUP_REMOTE` (rsync/ssh).
+
+```bash
+sudo cp /opt/dtrader/Instinct_trading/deploy/systemd/dtrader-backup.* /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now dtrader-backup.timer
+```
+
+- Sauvegarde quotidienne à 03:17 UTC dans `deploy/backups/`, avec somme SHA-256 et rétention de 14 jours.
+- Une archive de moins de 1 Kio est refusée.
+- Tester la restauration régulièrement (non destructif, base temporaire). L'identité age n'est copiée sur le serveur que le temps du test, puis effacée :
+
+```bash
+sudo install -o dtrader -g dtrader -m 600 ~/dtrader-backup-identity.txt /opt/dtrader/restore-identity.txt
+```
+
+```bash
+dtr scripts/restore.sh backups/<fichier>.dump.age /opt/dtrader/restore-identity.txt
+```
+
+```bash
+sudo shred -u /opt/dtrader/restore-identity.txt ~/dtrader-backup-identity.txt
+```
+
+## 9. Premier déploiement
+
+Choisir une révision précise (commit ou tag) de la branche validée par la CI :
+
+```bash
+dtr scripts/deploy.sh <commit>
+```
+
+Étapes du script :
+1. refus si l'arbre Git est modifié ;
+2. construction de l'image `dtrader:<commit>` ;
+3. sauvegarde, sauf au tout premier déploiement ;
+4. **migration explicite** ;
+5. `docker compose up -d` du seul projet `dtrader` ;
+6. test de fumée : `/health/ready` OK et `401` sur `/v1/ping` sans jeton ;
+7. ajout d'une ligne dans `.deploy-history`.
+
+L'API et le worker **refusent de démarrer** si une migration est en attente.
+
+Vérifications :
+
+```bash
+dtr docker compose ps
+```
+
+```bash
+curl -fsS https://dtrader.<votre-domaine>/health/live
+```
+
+## 10. Principals (tokens Bearer)
+
+Un token n'est affiché **qu'une fois**. Le rediriger vers un fichier protégé plutôt qu'à l'écran.
+
+Administrateur (scope `admin`, type `operator`), à conserver dans le gestionnaire de mots de passe :
+
+```bash
+( umask 077; dtr docker compose exec -T api node dist/cli/principal.js create admin operator read,trade,cancel,admin > ~/admin-token.json )
+```
+
+Instinct (`agent` : le scope `admin` lui est **refusé** par construction) :
+
+```bash
+( umask 077; dtr docker compose exec -T api node dist/cli/principal.js create instinct agent read,trade,cancel > ~/instinct-token.json )
+```
+
+Remise à Instinct : voir `docs/instinct.md` §2. Effacer ensuite les fichiers : `shred -u ~/admin-token.json ~/instinct-token.json`.
+
+Liste (préfixes uniquement, jamais les tokens) : `dtr docker compose exec -T api node dist/cli/principal.js list`.
+
+## 11. Premier test Instinct (jalon 1)
+
+Mode initial : `read_only`. Transmettre à Instinct le message de `docs/instinct.md` §3, puis attendre **sa** réponse (codes, `request_id`, nonce). Le succès de bout en bout n'est déclaré qu'à ce moment.
+
+## 12. Configuration du risque et mode paper
+
+Les appels admin passent par l'API. Depuis le serveur, `127.0.0.1:18080` évite Internet. Le token admin est lu depuis un fichier sans apparaître dans l'historique :
+
+```bash
+curl -sS -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" http://127.0.0.1:18080/v1/admin/risk-config
+```
+
+`~/.dtrader-admin-token` : fichier 600 de l'administrateur, qui contient uniquement le token.
+
+Nouvelle configuration : copier `examples/risk-config.example.json` vers `~/risk.json` et y mettre **vos** limites, **vos** stratégies et **votre** whitelist. DTrader n'en invente aucune. Chaque envoi crée une nouvelle version, sans jamais modifier les précédentes :
+
+```bash
+jq -n --slurpfile c ~/risk.json '{config: $c[0], comment: "limites initiales"}' | curl -sS -X PUT -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:18080/v1/admin/risk-config
+```
+
+Passage en paper et apport **fictif** :
+
+```bash
+curl -sS -X POST -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" -H 'Content-Type: application/json' -d '{"mode":"paper"}' http://127.0.0.1:18080/v1/admin/mode
+```
+
+```bash
+curl -sS -X POST -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" -H 'Content-Type: application/json' -d '{"amount":"1000"}' http://127.0.0.1:18080/v1/admin/paper/fund
+```
+
+Le mode live suit `docs/activation-live.md`. Il n'est **jamais** activé automatiquement.
+
+## 13. Mises à jour et retour arrière
+
+```bash
+dtr git fetch origin && dtr git log --oneline -5 origin/claude/amazing-brahmagupta-l43vgh
+```
+
+```bash
+dtr scripts/deploy.sh <nouveau-commit>
+```
+
+Retour arrière : `dtr cat .deploy-history`, puis `dtr scripts/deploy.sh <commit-précédent>`.
+- Si la version annulée avait appliqué une **migration**, le code précédent peut ne pas fonctionner sur le nouveau schéma : restaurer la sauvegarde prise automatiquement avant la migration (`docs/runbooks.md`, « Restauration »).
+- Les migrations sont versionnées et vérifiées par checksum. Une migration déjà appliquée et modifiée bloque le démarrage.
+
+## 14. Journaux et supervision
+
+| Quoi | Commande ou source |
+| --- | --- |
+| Journaux (JSON, rotation 10 Mo × 5) | `dtr docker compose logs --since 1h api worker` |
+| État des conteneurs et healthchecks | `dtr docker compose ps` |
+| Santé interne | `curl -s http://127.0.0.1:18080/health/ready` (base de données) |
+| Composants (worker, réconciliation, Telegram…) | `GET /v1/status` → `components[]` (heartbeats) |
+| Supervision externe | deux sondes HTTP, par exemple Uptime Kuma hors de ce serveur : `https://dtrader.<domaine>/health/live` (API) et `https://dtrader.<domaine>/health/worker` (503 si le worker ne publie plus son heartbeat depuis 120 s : il ne peut alors plus alerter lui-même) |
+| Alertes | Telegram (`TELEGRAM_ALERT_CHAT_ID`) : ordres incertains, règlement échoué, file morte des callbacks. Tout composant `degraded`/`error` pendant plus de 60 s (webhook Telegram, réconciliation, tâche périodique en échec…) déclenche une alerte et un événement `system.degraded`, puis un message de rétablissement |
+
+Les journaux ne contiennent ni token, ni secret de webhook, ni clé : en-têtes masqués, chaînes connues caviardées. Ce point a été vérifié dans les journaux des quatre conteneurs lors des tests locaux.
+
+## 15. Arrêt et désinstallation
+
+- Arrêt de DTrader seul : `dtr docker compose stop`. Les autres projets ne sont pas touchés.
+- Désinstallation, **destructive** (volumes = base de données) : faire d'abord une sauvegarde, puis `dtr docker compose down -v`. Supprimer aussi le timer systemd et l'utilisateur `dtrader`.

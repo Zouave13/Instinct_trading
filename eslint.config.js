@@ -17,5 +17,10 @@ export default tseslint.config(
   {
     files: ["scripts/**/*.ts", "src/cli/**/*.ts"],
     rules: { "no-console": "off" }
+  },
+  {
+    // Exemples JavaScript autonomes destinés à Instinct (exécutés par Node.js).
+    files: ["examples/**/*.mjs"],
+    languageOptions: { globals: { Buffer: "readonly", process: "readonly", console: "readonly" } }
   }
 );

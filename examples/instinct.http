@@ -1,0 +1,71 @@
+# Requêtes d'exemple Instinct -> DTrader (format « REST Client » / « .http »).
+# @token est lu depuis une variable d'environnement locale : ne jamais écrire le vrai token dans ce fichier.
+@base = https://<domaine-dtrader>/v1
+@token = {{$processEnv DTRADER_TOKEN}}
+
+### 1. Ping (jalon 1) -> 200 {"status":"ok","service":"dtrader","mode":"read_only","message":"pong","request_id":"req_..."}
+GET {{base}}/ping
+Authorization: Bearer {{token}}
+
+### 2. Test de connexion avec nonce -> 200, même nonce renvoyé
+POST {{base}}/connection-test
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"nonce":"a1b2c3d4e5f6"}
+
+### 3. Sans jeton -> 401 {"error":{"code":"auth_invalide",...}}
+GET {{base}}/ping
+
+### 4. État (mode, pause, composants)
+GET {{base}}/status
+Authorization: Bearer {{token}}
+
+### 5. Recherche de marchés -> markets[], discovery_ref (15 min)
+GET {{base}}/markets/search?query=election&limit=5
+Authorization: Bearer {{token}}
+
+### 6. Carnet et prix d'une issue
+GET {{base}}/price?asset_id=<asset_id>
+Authorization: Bearer {{token}}
+
+### 7. Ordre LIMIT (client_order_id généré et conservé AVANT l'envoi)
+POST {{base}}/order
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "client_order_id": "inst-20261203-0001",
+  "market_id": "<market_id>",
+  "asset_id": "<asset_id>",
+  "asset_type": "token_id",
+  "discovery_ref": "<discovery_ref>",
+  "side": "buy",
+  "limit_price": "0.45",
+  "quantity": "10",
+  "time_in_force": "GTC",
+  "strategy_id": "<strategy_id autorisée>",
+  "decision_id": "<identifiant de décision Instinct>"
+}
+
+### 8. Après un timeout : état de l'ordre par client_order_id (404 => renvoyer EXACTEMENT le même corps)
+GET {{base}}/order/by-client-order-id/inst-20261203-0001
+Authorization: Bearer {{token}}
+
+### 9. Annulation (idempotente)
+POST {{base}}/cancel
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"client_order_id":"inst-20261203-0001"}
+
+### 10. Événements par curseur (conserver next_after)
+GET {{base}}/events?after=0&limit=50
+Authorization: Bearer {{token}}
+
+### 11. Pause protectrice (scope cancel ; la reprise est réservée à l'administrateur)
+POST {{base}}/pause
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"reason":"anomalie détectée par Instinct"}
