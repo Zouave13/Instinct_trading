@@ -28,44 +28,50 @@ Depuis le serveur, à partir de l'adresse publique du compte :
 /opt/dtrader/Instinct_trading/deploy/scripts/inspect-wallet.sh 0x<adresse>
 ```
 
-Le script déduit le type de wallet du contrat on-chain sur Polygon :
-- **Deposit Wallet** : proxy beacon `0x7A18…c3a` ;
-- **Safe** : `VERSION()` et `getOwners()` ;
-- **Proxy Wallet** : proxy minimal EIP-1167 ;
-- **EOA** : aucun code à l'adresse.
+Le script ne demande aucune clé et n'envoie aucune transaction. Ce qu'il vérifie :
+- **Réseau** : chaque nœud RPC doit répondre `chainId 137` (Polygon PoS), sinon il est écarté.
+- **Type de wallet** : il est déduit du contrat on-chain et comparé aux **valeurs officielles** du SDK installé (`@polymarket/client` 0.21.0, `production.walletDerivation`), qui reprennent la page des contrats Polymarket :
+  - **Proxy Wallet** : clone EIP-1167 exact de l'implémentation officielle `0x44e9…eB4f`. Certitude : *confirmé*. Un clone d'une autre implémentation est classé *inconnu*.
+  - **Deposit Wallet** : beacon officiel `0x7A18…c3a`, ou implémentation UUPS officielle `0x58CA…B1eB`. Certitude : *confirmé*.
+  - **Safe** : `VERSION()` et `getOwners()`. Certitude : *probable*.
+  - **EOA** : aucun code à l'adresse.
+- **Montants** : solde **pUSD on-chain** (`0xC011…2DFB`), calculé en décimal exact.
+- **Profil public Polymarket** : rôle de l'adresse.
+- **Valeur des positions** : **Data API v2** (la v1 est retirée et répond 410).
 
-Il lit aussi :
-- le solde **pUSD on-chain** (`0xC011…2DFB`) ;
-- le profil public Polymarket ;
-- la valeur des positions (**Data API v2** ; la v1 est retirée et répond 410).
+Une source indisponible est signalée « indisponible », jamais comme un solde nul. La sortie indique aussi les sources et l'horodatage.
 
-Le type définitif est confirmé par le SDK (`client.account.walletType`) dès qu'un signer est configuré.
+**Constat du 2026-12-03 pour le compte communiqué** (inspection lancée par l'utilisateur sur le serveur) :
+- L'adresse `0x5325…a9` est le **wallet du compte**, c'est-à-dire le `proxyWallet` du profil, sur Polygon (137).
+- C'est un **Proxy Wallet Polymarket de l'ancien type**. Son implémentation, `0x44e999d5c2f66ef0861317f9a4805ac2e90aeb4f`, est **identique** à `proxyImplementation` dans la configuration officielle du SDK : le type est **confirmé** par une source officielle, pas seulement déduit de la date de création (2026-04-15).
+- Valeurs de l'instantané, qui **ne valent pas autorisation de dépense** : pUSD on-chain 69.68088 ; valeur estimée des positions 16.2243.
+- Les **positions** sont lisibles publiquement (Data API v2), avec la seule adresse configurée (`POLYMARKET_WALLET_ADDRESS`).
+- En revanche, le **disponible pour le CLOB**, les **allowances**, les **ordres ouverts** et les **exécutions du compte** exigent un client authentifié, c'est-à-dire un signer.
 
-Constat du 2026-12-03 pour le compte communiqué (profil public Polymarket) :
-- l'adresse `0x5325…a9` est bien le **wallet du compte** (`proxyWallet`) ;
-- compte créé le **2026-04-15**, avant le 4 mai 2026. Ce n'est donc probablement **pas** un Deposit Wallet, mais un Proxy ou un Safe. Le type exact se confirme avec le script ci-dessus, depuis le serveur ;
-- positions lisibles publiquement : DTrader les affiche avec la seule adresse configurée (`POLYMARKET_WALLET_ADDRESS`), sans signer ;
-- le **cash pUSD disponible pour le CLOB** exige en revanche un client authentifié.
+## 3. Options de signer pour ce compte (décision de l'utilisateur)
 
-## 3. Type de wallet et options
+Ce que fait le SDK installé : il **déduit** la relation signer/wallet de l'adresse du signer, par dérivation CREATE2 sur les fabriques officielles.
+- wallet égal au signer : `EOA` ;
+- Deposit Wallet, Safe ou **Proxy** dérivé du signer : `OWNER` ;
+- **tout autre cas** : *session key sur un Deposit Wallet*.
 
-| Wallet | Session key | Recommandation |
+Une mauvaise clé configurée pour un Proxy serait donc prise pour une session key. Deux protections DTrader l'empêchent :
+- `session-key.js relation` vérifie **hors ligne**, avant toute activation, la relation entre la clé (ou une simple adresse) et le wallet configuré ;
+- au démarrage, DTrader refuse le live si le type constaté (`OWNER` ou `SESSION_KEY`) diffère de `POLYMARKET_SIGNER_KIND`. Ce comportement est testé hors ligne avec le SDK réel.
+
+| | A. Compte actuel, clé du propriétaire (`owner_eoa`) | B. Deposit Wallet dédié + session key |
 | --- | --- | --- |
-| **Deposit Wallet** (tous les wallets déployés depuis le 4 mai 2026) | oui | **recommandé** : signer `session_key` |
-| Safe ou Proxy Wallet (plus anciens) | non (migration annoncée, pas encore disponible) | attendre la migration ; ne pas confier la clé du propriétaire au serveur |
+| Compatibilité aujourd'hui | **Oui**. SDK 0.21.0 : `OWNER / POLY_PROXY`. Signature d'ordre testée **hors ligne** avec le SDK réel : `signatureType` 1, maker = proxy, signer = propriétaire, hash vérifié. **Jamais testée sur Polymarket réel.** | Les session keys sont **réservées aux Deposit Wallets**. Pour les Proxy et Safe, la documentation annonce une migration « prévue », sans date : votre compte actuel **ne peut pas** en recevoir. Il faudrait **un autre compte**, créé par vous, si les conditions de Polymarket le permettent ; ni l'autorisation ni le parcours ne sont garantis ici. |
+| Droits réels de la clé sur le serveur | **Tous** : ordres, **retraits et transferts de la totalité** des fonds et positions du compte. DTrader ne l'utilise que pour signer des ordres, mais une compromission du serveur exposerait tout le compte. | Ordres et annulations **uniquement**, **pas de retrait**. Une clé volée peut néanmoins trader à perte, dans la limite des fonds de ce compte. |
+| Révocation, expiration | Aucune expiration. Pas de révocation de la clé elle-même : c'est l'identité du compte. En cas de doute, il faut déplacer les fonds vous-même. | Expiration à 180 jours. Révocation par le propriétaire (`revokeSessionKey`), qui annule aussi les ordres ouverts de la clé. |
+| Visibilité des ordres et trades | Tous les ordres et trades du compte, y compris ceux passés sur le site avec ce même signer. `/cancel_all` est borné aux ordres DTrader. | Ordres et trades de la session key ; `listWalletOpenOrders` voit tous les signers du wallet. |
+| Étapes manuelles | 1. Exporter la clé du propriétaire depuis Polymarket, sur votre Mac (comptes e-mail/Google : export depuis les paramètres du compte). 2. La saisir **au clavier sur le serveur** (`set-secret.sh polymarket_signer_key`). 3. Vérifier `relation` = `OWNER_POLY_PROXY`. 4. Configurer `owner_eoa`. | 1. Créer le compte. 2. L'approvisionner. 3. Générer la session key sur le serveur. 4. L'autoriser avec la clé du propriétaire **du nouveau compte** et une Relayer API key, depuis votre Mac (script SDK : aucun parcours sur le site n'est documenté). 5. Configurer `session_key`. |
+| Coûts | Aucun abonnement. | Aucun abonnement connu. Les frais éventuels de dépôt ou de transfert dépendent de votre moyen d'approvisionnement. |
+| Fonds et positions existants | Utilisables directement : 69.68 pUSD et les positions actuelles, d'après l'instantané. | Ils **restent** sur le compte actuel : DTrader ne les voit pas et ne les gère pas, sauf transfert de votre part. Rien n'oblige à déplacer des positions. |
 
-Si le compte est un **Proxy** ou un **Safe** (type ancien), il n'existe pas aujourd'hui de délégation sans pouvoir de retrait. Trois options :
+Les deux chemins sont prêts dans le logiciel. Aucun n'est activé.
 
-| Option | Pouvoirs de la clé sur le serveur | Avis |
-| --- | --- | --- |
-| A. Nouveau compte Polymarket dédié à DTrader (Deposit Wallet), approvisionné **par vous** du montant choisi, puis session key | ordres et annulations uniquement, **pas de retrait** ; exposition limitée au solde de ce compte | **recommandée** |
-| B. Clé du propriétaire du compte actuel sur le serveur (`owner_eoa`) | **tous** les pouvoirs : retrait de la totalité des fonds. Pour un Safe, c'est la clé MetaMask/Rabby, qui contrôle aussi tout ce qu'elle détient ailleurs | déconseillée ; uniquement par décision explicite |
-| C. Attendre la migration officielle vers les Deposit Wallets, annoncée par Polymarket | — | sans date connue |
-
-DTrader accepte techniquement `POLYMARKET_SIGNER_KIND=owner_eoa`, mais c'est **déconseillé**.
-- La clé du propriétaire a **tous** les pouvoirs, y compris le retrait des fonds.
-- Le live affiche alors un avertissement.
-- Ce mode n'est testé que hors ligne.
+**Option C : attendre la migration officielle** des Proxy vers les Deposit Wallets, annoncée par Polymarket sans date. En attendant, DTrader reste en lecture.
 
 ## 4. Pouvoirs réels de la session key
 
@@ -135,6 +141,33 @@ Le mode reste `read_only` ou `paper` tant que l'activation n'a pas été faite (
 ### 5.4 Approvisionnement
 
 Le dépôt de pUSD se fait par l'interface Polymarket. DTrader n'a **aucune** fonction de dépôt, de retrait ou de transfert.
+
+### 5.5 Option A : clé du propriétaire du Proxy (uniquement si vous choisissez cette option)
+
+Le live reste désactivé pendant toute cette procédure.
+
+1. Sur votre Mac, exportez la clé du propriétaire depuis les paramètres de votre compte Polymarket. Ne la collez **nulle part** ailleurs : ni chat, ni fichier, ni capture.
+2. Sur le serveur, saisissez-la au clavier : saisie masquée, hors historique, format `0x` suivi de 64 caractères hexadécimaux.
+
+```bash
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-secret.sh polymarket_signer_key
+```
+
+3. Écrivez la configuration, sans redémarrer :
+
+```bash
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-env.sh POLYMARKET_WALLET_ADDRESS=0x5325bfa20b2faa4907093090b65d340c6ef11aa9 POLYMARKET_SIGNER_KIND=owner_eoa POLYMARKET_SIGNER_KEY_FILE=/run/secrets/polymarket_signer_key
+```
+
+4. Vérifiez **hors ligne** que la clé est bien celle du propriétaire de ce Proxy (seule l'adresse publique s'affiche) :
+
+```bash
+dtr docker compose run --rm --no-deps -T api node dist/cli/session-key.js relation
+```
+
+Résultat attendu : `"relation":"OWNER_POLY_PROXY"`. Avec tout autre résultat, **arrêter** : ce n'est pas la bonne clé. Videz alors le fichier (`sudo bash -c ': > /opt/dtrader/Instinct_trading/deploy/secrets/polymarket_signer_key'`) et retirez `POLYMARKET_SIGNER_KEY_FILE`.
+
+5. Appliquez la configuration : `sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-env.sh --apply`. `/status` doit alors indiquer un signer `owner_eoa`. Le live reste bloqué (mode, limites, barrière serveur).
 
 ## 6. Expiration (180 jours)
 
