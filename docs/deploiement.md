@@ -82,24 +82,46 @@ Le script ne modifie rien. Il affiche :
 | Architecture | `x86_64` ou `aarch64` : images multi-architecture ; l'image applicative est construite sur place |
 | Ressources | minimum 2 Go de RAM et 10 Go libres ; CAX11 (4 Go, 40 Go) : largement suffisant (voir ci-dessus) |
 
-## 1. Prérequis (seulement s'ils sont absents)
+## 1. Accès administrateur, utilisateur de service et code
 
-Docker Engine et le plugin Compose v2, depuis le dépôt officiel Docker. Si Docker est **déjà** installé, ne pas le réinstaller : vérifier `docker compose version` (v2 requis).
+**Accès SSH**, à faire avant tout le reste, en gardant une session root ouverte jusqu'au dernier test :
+- utilisateur administrateur avec `sudo` et la même clé publique que root ;
+- fichier `/etc/ssh/sshd_config.d/10-dtrader-hardening.conf` : `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, puis `PermitRootLogin no`. Ubuntu lit ces fichiers par ordre alphabétique et la **première** valeur l'emporte : `10-…` passe avant `50-cloud-init.conf` ;
+- après chaque changement : `sshd -t`, `sshd -T`, `systemctl reload ssh`, puis test d'une **nouvelle** connexion depuis le poste.
 
-```bash
-sudo apt-get update && sudo apt-get install -y git age openssl curl jq rsync
-```
-
-## 2. Utilisateur de service et code
-
-Accès SSH : par clé uniquement. Vérifier `PasswordAuthentication no` et `PermitRootLogin no` (ou `prohibit-password`), ainsi qu'un utilisateur administrateur avec `sudo`. Ne modifier `sshd` qu'en gardant une session ouverte, pour éviter de se verrouiller dehors.
+**Utilisateur de service** (sans shell, sans connexion SSH) et **clé de déploiement GitHub en lecture seule**, générée sur le serveur. Les clés d'hôte de GitHub sont lues depuis `https://api.github.com/meta` (TLS vérifié) plutôt qu'acceptées à l'aveugle :
 
 ```bash
 sudo useradd --system --create-home --home-dir /opt/dtrader --shell /usr/sbin/nologin dtrader
 ```
 
+Bloc rejouable sans risque : la clé existante est conservée, et les clés d'hôte GitHub sont remplacées seulement si leur lecture réussit. Il affiche les empreintes des clés d'hôte de GitHub, comparables à celles publiées sur docs.github.com (« GitHub's SSH key fingerprints »), puis la clé publique de déploiement :
+
 ```bash
-sudo usermod -aG docker dtrader
+sudo -u dtrader -H bash -c 'set -e; umask 077; mkdir -p ~/.ssh; [ -f ~/.ssh/github_deploy ] || ssh-keygen -q -t ed25519 -N "" -C dtrader-deploy -f ~/.ssh/github_deploy; curl -fsS https://api.github.com/meta | python3 -c "import json,sys; print(\"\n\".join(\"github.com \"+k for k in json.load(sys.stdin)[\"ssh_keys\"]))" > ~/.ssh/known_hosts.new; mv ~/.ssh/known_hosts.new ~/.ssh/known_hosts; printf "Host github.com\n  IdentityFile ~/.ssh/github_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n" > ~/.ssh/config; ssh-keygen -lf ~/.ssh/known_hosts; cat ~/.ssh/github_deploy.pub'
+```
+
+Ajouter la clé **publique** affichée dans GitHub → dépôt `Zouave13/Instinct_trading` → Settings → Deploy keys → Add deploy key, **sans** cocher « Allow write access ». Elle est révocable à tout moment. Puis cloner :
+
+```bash
+sudo -u dtrader -H git clone --branch claude/amazing-brahmagupta-l43vgh git@github.com:Zouave13/Instinct_trading.git /opt/dtrader/Instinct_trading && sudo -u dtrader -H git -C /opt/dtrader/Instinct_trading log -1 --format='%H %s'
+```
+
+Aucun token, aucune URL contenant un identifiant : l'accès repose uniquement sur cette clé en lecture seule.
+
+## 2. Préparation de l'hôte (Docker, outils, swap)
+
+Le script vérifie l'empreinte de la clé de signature Docker (`9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88`) avant d'ajouter le dépôt officiel, puis installe :
+- Docker Engine et les plugins Compose et Buildx ;
+- age, jq, rsync.
+
+Il ajoute aussi `dtrader` au groupe `docker` et crée le swap demandé.
+- Il est idempotent et ne réinstalle pas un Docker existant.
+- Il ne touche ni à SSH ni au pare-feu.
+- Il a été testé deux fois de suite sur Ubuntu 24.04 vierge ; avec une empreinte inattendue, il s'arrête sans rien installer.
+
+```bash
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/setup-host.sh --swap 2G
 ```
 
 > L'appartenance au groupe `docker` équivaut à un accès root sur l'hôte. Réserver ce compte à DTrader et ne jamais y autoriser de connexion SSH.
@@ -109,28 +131,6 @@ Fonction d'aide, à ajouter au `~/.bashrc` de l'administrateur. Toutes les comma
 ```bash
 dtr() { sudo -u dtrader -H bash -c 'cd /opt/dtrader/Instinct_trading/deploy && "$@"' _ "$@"; }
 ```
-
-Clé de déploiement GitHub en **lecture seule** (nécessaire si le dépôt est privé) :
-
-```bash
-sudo -u dtrader -H ssh-keygen -t ed25519 -N "" -C dtrader-deploy -f /opt/dtrader/.ssh/github_deploy
-```
-
-```bash
-sudo -u dtrader -H cat /opt/dtrader/.ssh/github_deploy.pub
-```
-
-Ajouter cette clé **publique** dans GitHub → dépôt `Zouave13/Instinct_trading` → Settings → Deploy keys, **sans** cocher « Allow write access ». Puis :
-
-```bash
-sudo -u dtrader -H bash -c 'printf "Host github.com\n  IdentityFile ~/.ssh/github_deploy\n  IdentitiesOnly yes\n" > ~/.ssh/config && chmod 600 ~/.ssh/config'
-```
-
-```bash
-sudo -u dtrader -H git clone git@github.com:Zouave13/Instinct_trading.git /opt/dtrader/Instinct_trading
-```
-
-Le premier `git clone` demande de confirmer l'empreinte de github.com. La comparer avec celle publiée par GitHub (docs.github.com, « GitHub's SSH key fingerprints »).
 
 ## 3. Configuration non secrète
 
