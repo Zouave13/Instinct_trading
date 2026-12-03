@@ -97,9 +97,16 @@ Un principal de type `agent` ne peut techniquement pas recevoir le scope `admin`
   "quantity": "10",
   "time_in_force": "GTC",
   "strategy_id": "<stratégie autorisée par l'administrateur>",
-  "decision_id": "<identifiant de la décision Instinct>"
+  "decision_id": "<identifiant de la décision Instinct>",
+  "decision_valid_until": "2026-12-03T12:05:00Z"
 }
 ```
+
+`decision_valid_until` est facultatif mais recommandé.
+- Passé cette échéance, DTrader refuse d'exécuter la décision (`422 decision_expiree`). Une intention périmée n'est ainsi jamais exécutée tardivement.
+- Il est exclu du hash d'idempotence : un rejeu d'un ordre déjà reçu renvoie son état courant, même après l'échéance.
+- Sans ce champ, la fraîcheur reste bornée par la validité du `discovery_ref` (15 min).
+- DTrader ne met aucun ordre en file pour l'exécuter plus tard : chaque soumission est traitée pendant la requête.
 
 5. **Interpréter la réponse** :
 
@@ -112,6 +119,7 @@ Un principal de type `agent` ne peut techniquement pas recevoir le scope `admin`
 | 422 | refus métier : `limite_depassee`, `fonds_insuffisants`, `allowance_insuffisante`, `position_insuffisante`, `prix_invalide`, `quantite_invalide`, `discovery_expiree`, `asset_non_decouvert` | ne pas réessayer à l'identique ; une nouvelle décision corrigée prend un nouveau `client_order_id` |
 | 403 `marche_non_autorise` | hors whitelist | ne pas réessayer |
 | 423 `trading_suspendu` | mode `read_only`, pause, ou prérequis live absents | attendre l'administrateur |
+| 422 `decision_expiree` | `decision_valid_until` dépassé : l'ordre n'a été ni enregistré ni soumis | nouvelle décision, nouveau `client_order_id` |
 | 409 `marche_ferme` | marché fermé ou n'acceptant pas d'ordres | ne pas réessayer |
 | 451 `restriction_geographique` | restriction géographique | ne pas réessayer |
 | 429 `rate_limited` | trop de requêtes | voir §6 |

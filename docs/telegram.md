@@ -20,57 +20,36 @@ sudo bash -c 'cd /opt/dtrader/Instinct_trading/deploy && scripts/set-secret.sh t
    - `/setprivacy` → **Enable**.
 4. Si le token a pu fuiter : `/revoke` dans BotFather, puis ressaisir le nouveau token avec `set-secret.sh`. Voir `docs/runbooks.md`.
 
-## 2. Identifiants numériques
+## 2. Identifiants et activation (`telegram-setup.sh`)
 
-DTrader n'accepte un message que si **l'user_id ET le chat_id** figurent dans les listes autorisées. Les noms d'utilisateur (`@pseudo`) ne sont pas utilisés, car ils peuvent changer.
-
-Pour obtenir vos IDs sans outil tiers :
-1. Envoyer `/start` à votre bot.
-2. Webhook **pas encore configuré** : appeler `getUpdates` **depuis le serveur**, en lisant le token depuis le fichier, sans l'afficher :
+1. Saisir le token **sur le serveur**, au clavier : `sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-secret.sh telegram_bot_token`.
+2. Envoyer `/start` au bot depuis votre compte, en conversation privée.
+3. Lire les identifiants réels. Le token est lu dans son fichier et n'est jamais affiché :
 
 ```bash
-sudo bash -c 'curl -sS "https://api.telegram.org/bot$(cat /opt/dtrader/Instinct_trading/deploy/secrets/telegram_bot_token)/getUpdates" | jq ".result[].message | {user_id: .from.id, chat_id: .chat.id}"'
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/telegram-setup.sh
 ```
 
-En conversation privée, `chat_id` = `user_id`. Ce sont des nombres, et non des secrets.
-
-Dans `deploy/.env` :
-
-```dotenv
-TELEGRAM_MODE=webhook
-TELEGRAM_ALLOWED_USER_IDS=<votre user_id>
-TELEGRAM_ALLOWED_CHAT_IDS=<votre chat_id>
-TELEGRAM_ALERT_CHAT_ID=<chat_id qui reçoit alertes et rapport>
-TELEGRAM_BOT_TOKEN_FILE=/run/secrets/telegram_bot_token
-TELEGRAM_WEBHOOK_SECRET_FILE=/run/secrets/telegram_webhook_secret
-```
-
-Le secret du webhook est généré par `init-secrets.sh`, distinct du token. Il est vérifié en temps constant sur l'en-tête `X-Telegram-Bot-Api-Secret-Token`.
-
-## 3. Activation du webhook
+4. Configurer avec **vos** IDs (`user_id` et `chat_id` du message privé) :
 
 ```bash
-dtr docker compose up -d --force-recreate api worker
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/telegram-setup.sh --user-id <user_id> --chat-id <chat_id>
 ```
 
-```bash
-dtr docker compose exec -T api node dist/cli/telegram.js set-webhook
-```
+Ce que fait le script :
+- il vérifie qu'un message **privé** de cet utilisateur existe dans ce chat ;
+- il écrit la configuration non secrète (`TELEGRAM_MODE=webhook`, IDs, chat d'alerte, fichiers secrets) ;
+- il recrée `api` et `worker`, puis enregistre le webhook (avec son secret) et le menu des commandes.
 
-```bash
-dtr docker compose exec -T api node dist/cli/telegram.js info
-```
-
-- `set-webhook` enregistre `https://<domaine>/telegram/webhook`, `allowed_updates: ["message"]` et le secret. Le secret n'est jamais affiché.
-- `info` montre l'URL, `pending_update_count` et la dernière erreur.
-- Le worker vérifie le webhook toutes les 5 minutes et alerte s'il ne correspond pas à l'URL attendue.
-
-Fonctionnement :
-- le webhook **persiste** l'update en base (dédoublonnée par `update_id`) puis répond 200 immédiatement ;
-- le worker traite la file durable ;
-- un update rejoué par Telegram n'est jamais exécuté deux fois.
-
-Le **long polling** est réservé au développement. Il est refusé si `NODE_ENV=production` ou si un webhook est configuré : jamais les deux en même temps.
+Règles d'accès :
+- un message n'est traité que si l'**user_id ET le chat_id** sont autorisés **et** que la conversation est **privée**. Groupes, canaux et autres utilisateurs sont ignorés sans réponse et journalisés (`telegram.unauthorized`) ;
+- les noms d'utilisateur (`@pseudo`) ne sont pas utilisés ;
+- le secret du webhook est généré par `init-secrets.sh`, distinct du token. Il est vérifié en temps constant sur l'en-tête `X-Telegram-Bot-Api-Secret-Token`. Un update forgé reçoit 401 et n'est jamais mis en file ;
+- le webhook **persiste** l'update (dédoublonné par `update_id`) avant de répondre 200 ; le worker traite ensuite la file durable ;
+- le long polling est réservé au développement : il est refusé en production ou si un webhook est actif ;
+- les envois respectent `retry_after` en cas de 429, et les messages sont limités à 4 000 caractères ;
+- aucun bouton n'est utilisé, donc il n'y a aucun callback de bouton à vérifier ;
+- les messages partent en texte brut, sans `parse_mode` : un texte de marché ne peut pas injecter de balisage.
 
 ## 4. Commandes
 
@@ -78,6 +57,7 @@ Seules les commandes structurées sont acceptées. Le texte libre est refusé, e
 
 | Commande | Effet | Confirmation |
 | --- | --- | --- |
+| `/help` | aide et syntaxe exacte de chaque commande | — |
 | `/status` | mode, pause, version de la config de risque, signer, ordres incertains, santé des composants | — |
 | `/balance [paper\|live]` | solde (`[PAPER - fictif]` en paper ; « indisponible » plutôt qu'un faux chiffre) | — |
 | `/positions [paper\|live]` | positions | — |
@@ -85,6 +65,8 @@ Seules les commandes structurées sont acceptées. Le texte libre est refusé, e
 | `/fills` | 10 dernières exécutions, avec statut de règlement | — |
 | `/search <texte>` | recherche de marchés (textes Polymarket signalés comme non vérifiés) | — |
 | `/market <market_id>` | détail : statut, tick, minimum, issues, asset_id, mécanisme de résolution | — |
+| `/price <market_id> <0\|1\|yes\|no>` | meilleur bid/ask, midpoint, spread, dernier échange, âge du carnet | — |
+| `/book <market_id> <0\|1\|yes\|no>` | carnet, 5 niveaux de chaque côté, tick et minimum | — |
 | `/order <market_id> <0\|1\|yes\|no> <buy\|sell> <prix> <quantité> <strategy_id>` | prépare un ordre **LIMIT** et affiche le récapitulatif | **oui** |
 | `/confirm <code>` | confirme l'action préparée : code de 8 caractères, valable 2 minutes, usage unique, lié au même utilisateur et au même chat | — |
 | `/cancel <order_uuid\|order_id\|client_order_id>` | annule un ordre | — |
@@ -98,6 +80,11 @@ Seules les commandes structurées sont acceptées. Le texte libre est refusé, e
 L'utilisateur autorisé sur Telegram est administrateur (principal interne `telegram-operator`, sans token HTTP).
 - Le passage en `live` exige toujours les barrières de `docs/activation-live.md`.
 - Un ordre passé depuis Telegram reçoit le `client_order_id` `tg-<update_id>`. Un update rejoué ne crée donc jamais un second ordre.
+
+La confirmation `/confirm` concerne **uniquement** les ordres préparés depuis Telegram.
+- Les ordres d'Instinct passent par l'API, sous les limites et la politique live actives, **sans** confirmation par ordre.
+- Ils sont notifiés à chaque étape : reçu, refusé, soumis, ouvert, partiellement exécuté, exécuté, annulé, expiré, incertain.
+- Une notification Telegram en échec n'a **aucun** effet sur l'ordre : elle n'est jamais une raison de le resoumettre.
 
 ## 5. Notifications envoyées
 

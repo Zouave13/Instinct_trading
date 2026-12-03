@@ -148,8 +148,12 @@ export class FakeTrading implements TradingPort {
   async getConditionalBalance(assetId: string, _v: ProtocolVersion): Promise<BalanceAllowance> {
     return { balanceBase: this.conditional.get(assetId) ?? "0", allowances: {} };
   }
+  /** Ordres ouverts passés HORS DTrader (site Polymarket, autre outil) sur le même wallet. */
+  externalOpen: UpstreamOrder[] = [];
+  failWalletOrders = false;
   async listWalletOpenOrders() {
-    return [...this.remote.values()].filter((o) => o.status === "live");
+    if (this.failWalletOrders) throw new UpstreamUnavailableError("wallet orders indisponibles");
+    return [...[...this.remote.values()].filter((o) => o.status === "live"), ...this.externalOpen];
   }
   async getOrder(id: string) {
     return this.remote.get(id) ?? null;

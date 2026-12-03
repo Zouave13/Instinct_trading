@@ -23,7 +23,7 @@
   - limites de risque ;
   - fichier 600 lisible uniquement par l'uid des conteneurs ;
   - conteneurs non-root, en lecture seule, sans capacités ;
-  - révocation (`docs/compte-polymarket.md` §7).
+  - révocation (`docs/compte-polymarket.md` §8).
 
 ## 2. Authentification et autorisation
 
@@ -97,7 +97,7 @@ Règles appliquées par le code et la configuration :
 - saisie des secrets tiers au clavier, sur le serveur (`set-secret.sh`, sans écho), jamais en argument, dans une URL, dans un chat ou dans Telegram ;
 - remise d'un token à Instinct : `docs/instinct.md` §2.
 
-Rotation et révocation : `docs/runbooks.md` §4 à §6, et `docs/compte-polymarket.md` §6 et §7.
+Rotation et révocation : `docs/runbooks.md` §4 à §6, et `docs/compte-polymarket.md` §7 et §8.
 
 ## 6. Conteneurs et réseau
 

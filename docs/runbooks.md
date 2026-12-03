@@ -1,9 +1,8 @@
 # Runbooks : incidents et opérations
 
 Conventions :
-- `dtr` est la fonction de `docs/deploiement.md` §2 ;
-- `~/.dtrader-admin-token` est le fichier 600 de l'administrateur qui contient le token admin ;
-- les appels admin passent par `http://127.0.0.1:18080`, depuis le serveur.
+- `dtr` est la commande installée par `setup-host.sh` : elle exécute une commande en tant que `dtrader` dans `deploy/` ;
+- l'administration se fait par SSH avec `dtr docker compose exec -T api node dist/cli/admin.js <commande>`, sans token admin : `status`, `live-gate`, `risk-get`, `risk-set`, `mode`, `pause`, `resume`, `resolve-unknown`.
 
 SQL en lecture :
 
@@ -36,7 +35,7 @@ dtr docker compose exec -T postgres psql -U dtrader -d dtrader
 3. Si l'ordre est **confirmé absent** après au moins 5 minutes, le clore sans resoumettre. DTrader revérifie par hash juste avant ; refus si l'ordre existe ou si des fills existent :
 
 ```bash
-curl -sS -X POST -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" -H 'Content-Type: application/json' -d '{"resolution":"absent"}' http://127.0.0.1:18080/v1/admin/orders/<order_uuid>/resolve-unknown
+dtr docker compose exec -T api node dist/cli/admin.js resolve-unknown <order_uuid>
 ```
 
 4. Rappeler à Instinct : **jamais** de nouveau `client_order_id` pour la même décision tant que l'issue est inconnue.
@@ -223,4 +222,4 @@ UPDATE system_state SET mode = 'read_only', paused = true, paused_reason = 'rest
 
 ## 14. Fuite de la session key Polymarket
 
-Voir `docs/compte-polymarket.md` §7 : pause, révocation par le propriétaire (qui annule les ordres de la clé), clé vidée, live désactivé, audit.
+Voir `docs/compte-polymarket.md` §8 : pause, révocation par le propriétaire (qui annule les ordres de la clé), clé vidée, live désactivé, audit.

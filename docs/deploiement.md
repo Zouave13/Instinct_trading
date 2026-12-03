@@ -89,50 +89,75 @@ Le script ne modifie rien. Il affiche :
 - fichier `/etc/ssh/sshd_config.d/10-dtrader-hardening.conf` : `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, puis `PermitRootLogin no`. Ubuntu lit ces fichiers par ordre alphabétique et la **première** valeur l'emporte : `10-…` passe avant `50-cloud-init.conf` ;
 - après chaque changement : `sshd -t`, `sshd -T`, `systemctl reload ssh`, puis test d'une **nouvelle** connexion depuis le poste.
 
-**Utilisateur de service** (sans shell, sans connexion SSH) et **clé de déploiement GitHub en lecture seule**, générée sur le serveur. Les clés d'hôte de GitHub sont lues depuis `https://api.github.com/meta` (TLS vérifié) plutôt qu'acceptées à l'aveugle :
+**Compte de service et clé de déploiement GitHub en lecture seule**, générée sur le serveur.
+- Le compte `dtrader` n'a ni shell ni connexion SSH.
+- Les clés d'hôte de GitHub sont lues depuis `https://api.github.com/meta` (TLS vérifié), donc jamais acceptées à l'aveugle.
+- Le bloc ne contient ni barre oblique inverse, ni heredoc, ni guillemets imbriqués. Il peut être rejoué : la clé existante est conservée.
 
 ```bash
+sudo apt-get install -y -qq jq
 sudo useradd --system --create-home --home-dir /opt/dtrader --shell /usr/sbin/nologin dtrader
+sudo install -d -m 700 -o dtrader -g dtrader /opt/dtrader/.ssh
+sudo test -f /opt/dtrader/.ssh/github_deploy || sudo -u dtrader ssh-keygen -q -t ed25519 -N '' -C dtrader-deploy -f /opt/dtrader/.ssh/github_deploy
+curl -fsS https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' | sudo -u dtrader tee /opt/dtrader/.ssh/known_hosts > /dev/null
+{ echo 'Host github.com'; echo '  IdentityFile ~/.ssh/github_deploy'; echo '  IdentitiesOnly yes'; echo '  StrictHostKeyChecking yes'; } | sudo -u dtrader tee /opt/dtrader/.ssh/config > /dev/null
+sudo chmod 600 /opt/dtrader/.ssh/config /opt/dtrader/.ssh/known_hosts
+sudo -u dtrader ssh-keygen -lf /opt/dtrader/.ssh/known_hosts
+sudo cat /opt/dtrader/.ssh/github_deploy.pub
 ```
 
-Bloc rejouable sans risque : la clé existante est conservée, et les clés d'hôte GitHub sont remplacées seulement si leur lecture réussit. Il affiche les empreintes des clés d'hôte de GitHub, comparables à celles publiées sur docs.github.com (« GitHub's SSH key fingerprints »), puis la clé publique de déploiement :
+Ajouter la clé **publique** affichée dans GitHub → `Zouave13/Instinct_trading` → Settings → Deploy keys → Add deploy key, **sans** cocher « Allow write access ». Puis cloner et installer, en une fois, le **commit exact** dont la CI est verte :
 
 ```bash
-sudo -u dtrader -H bash -c 'set -e; umask 077; mkdir -p ~/.ssh; [ -f ~/.ssh/github_deploy ] || ssh-keygen -q -t ed25519 -N "" -C dtrader-deploy -f ~/.ssh/github_deploy; curl -fsS https://api.github.com/meta | python3 -c "import json,sys; print(\"\n\".join(\"github.com \"+k for k in json.load(sys.stdin)[\"ssh_keys\"]))" > ~/.ssh/known_hosts.new; mv ~/.ssh/known_hosts.new ~/.ssh/known_hosts; printf "Host github.com\n  IdentityFile ~/.ssh/github_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n" > ~/.ssh/config; ssh-keygen -lf ~/.ssh/known_hosts; cat ~/.ssh/github_deploy.pub'
-```
-
-Ajouter la clé **publique** affichée dans GitHub → dépôt `Zouave13/Instinct_trading` → Settings → Deploy keys → Add deploy key, **sans** cocher « Allow write access ». Elle est révocable à tout moment. Puis cloner :
-
-```bash
-sudo -u dtrader -H git clone --branch claude/amazing-brahmagupta-l43vgh git@github.com:Zouave13/Instinct_trading.git /opt/dtrader/Instinct_trading && sudo -u dtrader -H git -C /opt/dtrader/Instinct_trading log -1 --format='%H %s'
+sudo -u dtrader -H git clone --quiet --branch claude/amazing-brahmagupta-l43vgh git@github.com:Zouave13/Instinct_trading.git /opt/dtrader/Instinct_trading
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/install.sh --commit <SHA complet> --domain dtrader.exemple.fr --swap 2G
 ```
 
 Aucun token, aucune URL contenant un identifiant : l'accès repose uniquement sur cette clé en lecture seule.
 
-## 2. Préparation de l'hôte (Docker, outils, swap)
+## 2. Installation automatisée (`install.sh`)
 
-Le script vérifie l'empreinte de la clé de signature Docker (`9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88`) avant d'ajouter le dépôt officiel, puis installe :
-- Docker Engine et les plugins Compose et Buildx ;
-- age, jq, rsync.
+`install.sh` est idempotent : chaque étape détecte l'état existant, et le script peut être relancé sans risque.
 
-Il ajoute aussi `dtrader` au groupe `docker` et crée le swap demandé.
-- Il est idempotent et ne réinstalle pas un Docker existant.
-- Il ne touche ni à SSH ni au pare-feu.
-- Il a été testé deux fois de suite sur Ubuntu 24.04 vierge ; avec une empreinte inattendue, il s'arrête sans rien installer.
+1. **Commit exact** : le dépôt est placé sur le SHA demandé, puis le script se relance depuis cette version, **avant** toute autre action.
+2. **Hôte** (`setup-host.sh`) :
+   - Docker Engine, Compose et Buildx depuis le dépôt officiel, après vérification de l'empreinte de la clé (`9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88`) ;
+   - age, jq, rsync ;
+   - `dtrader` ajouté au groupe `docker` ;
+   - commande `/usr/local/bin/dtr` ;
+   - swap ;
+   - **pare-feu ufw** : les ports SSH effectifs (`sshd -T`) sont autorisés **en premier**, puis 80/tcp, 443/tcp et 443/udp. Les connexions établies ne sont pas coupées. Option `--no-firewall` pour l'ignorer.
+3. **Configuration non secrète** : `.env` créé, domaine et URL publique écrits, valeurs d'exemple `<…>` neutralisées.
+4. **Secrets techniques** générés sans affichage (`init-secrets.sh`).
+5. **Déploiement** (`deploy.sh`) :
+   - build de l'image du commit (réutilisée si elle existe déjà) ;
+   - sauvegarde si elle est configurée ;
+   - migration, démarrage, test de fumée ;
+   - étiquette de l'image enregistrée dans `.env` (`DTRADER_IMAGE_TAG`).
+6. **HTTPS** vérifié avec la validation **normale** du certificat (jamais `curl -k`). Le script vérifie aussi le 401 sans jeton et la sonde du worker.
+7. **Résumé** : état des conteneurs et inventaire des valeurs manquantes (`config-check`), sans aucun secret.
 
-```bash
-sudo /opt/dtrader/Instinct_trading/deploy/scripts/setup-host.sh --swap 2G
-```
+Testé de bout en bout sur Ubuntu 24.04, compte de service compris : bascule de commit, relance idempotente, migrations, 4 conteneurs sains. Avec `localhost`, l'étape 6 refuse comme prévu un certificat non publiquement valide.
+
+`dtr <commande>` exécute une commande en tant que `dtrader` dans `deploy/`, par exemple `dtr docker compose ps`.
 
 > L'appartenance au groupe `docker` équivaut à un accès root sur l'hôte. Réserver ce compte à DTrader et ne jamais y autoriser de connexion SSH.
 
-Fonction d'aide, à ajouter au `~/.bashrc` de l'administrateur. Toutes les commandes suivantes l'utilisent :
+**Modifier une valeur non secrète** : `set-env.sh` n'accepte que les variables réellement lues par DTrader ou Compose, avec contrôle du format. Avec `--apply`, il valide la configuration puis recrée `api` et `worker` :
 
 ```bash
-dtr() { sudo -u dtrader -H bash -c 'cd /opt/dtrader/Instinct_trading/deploy && "$@"' _ "$@"; }
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-env.sh REPORT_TIMEZONE=Europe/Oslo --apply
+```
+
+**Administration sans token admin** (limites, mode, live-gate, pause/reprise, ordres `unknown`), par SSH, avec les mêmes contrôles que l'API :
+
+```bash
+dtr docker compose exec -T api node dist/cli/admin.js status
 ```
 
 ## 3. Configuration non secrète
+
+> Les sections 3 à 9 détaillent ce que `install.sh` fait déjà (référence en cas de problème). Ne pas les refaire à la main.
 
 ```bash
 dtr cp .env.example .env
@@ -324,33 +349,23 @@ Liste (préfixes uniquement, jamais les tokens) : `dtr docker compose exec -T ap
 
 Mode initial : `read_only`. Transmettre à Instinct le message de `docs/instinct.md` §3, puis attendre **sa** réponse (codes, `request_id`, nonce). Le succès de bout en bout n'est déclaré qu'à ce moment.
 
-## 12. Configuration du risque et mode paper
+## 12. Limites de risque et mode
 
-Les appels admin passent par l'API. Depuis le serveur, `127.0.0.1:18080` évite Internet. Le token admin est lu depuis un fichier sans apparaître dans l'historique :
+Les limites se définissent par SSH, avec la commande d'administration locale. Aucun token admin n'est nécessaire.
 
-```bash
-curl -sS -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" http://127.0.0.1:18080/v1/admin/risk-config
-```
-
-`~/.dtrader-admin-token` : fichier 600 de l'administrateur, qui contient uniquement le token.
-
-Nouvelle configuration : copier `examples/risk-config.example.json` vers `~/risk.json` et y mettre **vos** limites, **vos** stratégies et **votre** whitelist. DTrader n'en invente aucune. Chaque envoi crée une nouvelle version, sans jamais modifier les précédentes :
+1. Copier `examples/risk-config.example.json` vers `~/risk.json`.
+2. Y mettre **vos** limites, **vos** stratégies et **votre** whitelist. DTrader n'en invente aucune.
+3. Envoyer le fichier. Chaque envoi crée une nouvelle version, sans jamais modifier les précédentes :
 
 ```bash
-jq -n --slurpfile c ~/risk.json '{config: $c[0], comment: "limites initiales"}' | curl -sS -X PUT -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:18080/v1/admin/risk-config
+dtr docker compose exec -T api node dist/cli/admin.js risk-set "limites initiales" < ~/risk.json
 ```
 
-Passage en paper et apport **fictif** :
+Le mode paper est **facultatif** : aucune phase de simulation n'est imposée avant le live. Le live suit `docs/activation-live.md`. Il n'est **jamais** activé automatiquement :
 
 ```bash
-curl -sS -X POST -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" -H 'Content-Type: application/json' -d '{"mode":"paper"}' http://127.0.0.1:18080/v1/admin/mode
+dtr docker compose exec -T api node dist/cli/admin.js live-gate
 ```
-
-```bash
-curl -sS -X POST -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" -H 'Content-Type: application/json' -d '{"amount":"1000"}' http://127.0.0.1:18080/v1/admin/paper/fund
-```
-
-Le mode live suit `docs/activation-live.md`. Il n'est **jamais** activé automatiquement.
 
 ## 13. Mises à jour et retour arrière
 

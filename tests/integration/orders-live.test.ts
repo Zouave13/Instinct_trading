@@ -170,6 +170,35 @@ describe("ordres live (faux CLOB, aucun fonds réel)", () => {
       expect(cur.reserved_cash).toBe("4.5");
     });
 
+    it("ordres ouverts hors DTrader : comptés dans le cash engagé et l'exposition ; lecture impossible -> refus sans soumission", async () => {
+      const ext = (asset: string) => ({ order_id: "0x" + asset.padStart(64, "e"), condition_id: null, asset_id: asset, side: "buy" as const, price: "0.49", original_size: "200", size_matched: "0", status: "live", order_type: "GTC", created_at: null, expires_at: null, signer_address: null, maker_address: null });
+      // Un BUY de 98 pUSD resté ouvert sur le site, sur un AUTRE marché : il ne reste que 2 pUSD disponibles.
+      t.externalOpen = [ext("9999")];
+      const ref = await discover(h, token);
+      const r = await post(orderBody(ref));
+      expect(r.statusCode).toBe(422);
+      expect(r.json().error.code).toBe("fonds_insuffisants");
+      expect(t.postCalls).toBe(0);
+      // Même marché : avec du cash, le plafond par marché tient compte de l'ordre externe (98 + 4,5 > 100).
+      t.externalOpen = [ext("1111")];
+      t.collateralBase = "1000000000";
+      const r2 = await post(orderBody(await discover(h, token)));
+      expect(r2.statusCode).toBe(422);
+      expect(r2.json().error.code).toBe("limite_depassee");
+      expect(t.postCalls).toBe(0);
+      // Lecture des ordres du wallet impossible : refus (fail-closed), aucun POST.
+      t.externalOpen = [];
+      t.failWalletOrders = true;
+      const r3 = await post(orderBody(await discover(h, token)));
+      expect(r3.statusCode).toBe(502);
+      expect(r3.json().error.code).toBe("upstream_indisponible");
+      expect(t.postCalls).toBe(0);
+      t.failWalletOrders = false;
+      const r4 = await post(orderBody(await discover(h, token)));
+      expect(r4.statusCode).toBe(201);
+      expect(t.postCalls).toBe(1);
+    });
+
     it("statut et visibilité de la session key exposés sans secret", async () => {
       const s = (await h.app.inject({ method: "GET", url: "/v1/status", headers: auth(token) })).json();
       expect(s.mode).toBe("live");

@@ -144,7 +144,7 @@ Avec un `fetch` simulé (test `tests/unit/sdk-adapter.test.ts`) :
 ## 5. Limites de l'implémentation actuelle
 
 - **WebSocket** : non testable depuis cet environnement (proxy sortant sans WebSocket). La réconciliation repose sur des lectures REST périodiques (30 s par défaut). Le flux WS utilisateur pourra s'ajouter plus tard pour réduire la latence ; la correction n'en dépend pas.
-- **Expiration de la session key (180 jours)** : la session key ne peut pas lire elle-même sa date d'expiration (`fetchSessionKeys()` exige le client du propriétaire). L'administrateur la déclare donc (`POLYMARKET_SESSION_KEY_EXPIRES_AT`, d'après `validUntil`). Le worker alerte 14 jours avant, et le live est bloqué une fois la date passée. Le renouvellement est manuel (`docs/compte-polymarket.md` §6).
+- **Expiration de la session key (180 jours)** : la session key ne peut pas lire elle-même sa date d'expiration (`fetchSessionKeys()` exige le client du propriétaire). L'administrateur la déclare donc (`POLYMARKET_SESSION_KEY_EXPIRES_AT`, d'après `validUntil`). Le worker alerte 14 jours avant, et le live est bloqué une fois la date passée. Le renouvellement est manuel (`docs/compte-polymarket.md` §7).
 - **Aucun ordre live n'a été passé** : la soumission réelle, l'annulation réelle et la réconciliation réelle n'ont été testées qu'avec des adaptateurs simulés et la signature hors ligne du SDK réel.
 
 ---

@@ -1,6 +1,7 @@
-import { D } from "../domain/decimal.js";
+import { D, isDecimalString } from "../domain/decimal.js";
 import type { Dec } from "../domain/decimal.js";
 import type { Queryable } from "../persistence/db.js";
+import type { UpstreamOrder } from "../polymarket/types.js";
 import type { ExposureState } from "../risk/engine.js";
 import type { Notifier } from "./notifier.js";
 
@@ -334,6 +335,44 @@ export async function ledgerPositions(q: Queryable, accountId: string): Promise<
 }
 
 /** Collecte de l'état d'exposition d'un compte (à appeler sous verrou de compte). */
+/**
+ * Ordres ouverts du wallet NON passés par DTrader (site Polymarket, autre outil) : ajoutés à l'exposition et
+ * aux engagements pour ne pas sous-estimer le risque. BUY : reliquat × prix en cash engagé et en exposition
+ * (marché/événement si l'asset est connu) ; SELL : parts engagées. Retourne le nombre d'ordres externes pris en compte.
+ */
+export async function addExternalOpenOrders(q: Queryable, exposure: ExposureState, upstreamOpen: UpstreamOrder[]): Promise<number> {
+  const ids = upstreamOpen.map((o) => o.order_id).filter((x) => x.length > 0);
+  if (ids.length === 0) return 0;
+  const known = new Set(
+    (await q.query<{ order_id: string }>("SELECT order_id FROM orders WHERE order_id = ANY($1)", [ids])).rows.map((r) => r.order_id)
+  );
+  const external = upstreamOpen.filter((o) => o.order_id && !known.has(o.order_id));
+  if (external.length === 0) return 0;
+  const meta = new Map(
+    (await q.query<{ asset_id: string; market_id: string; event_id: string | null }>(
+      "SELECT asset_id, market_id, event_id FROM asset_meta WHERE asset_id = ANY($1)",
+      [external.map((o) => o.asset_id)]
+    )).rows.map((r) => [r.asset_id, r])
+  );
+  const add = (m: Map<string, Dec>, k: string | null | undefined, x: Dec) => {
+    if (k) m.set(k, (m.get(k) ?? new D(0)).plus(x));
+  };
+  for (const o of external) {
+    if (!isDecimalString(o.original_size) || !isDecimalString(o.size_matched) || !isDecimalString(o.price)) continue;
+    const remaining = D.max(new D(o.original_size).minus(o.size_matched), 0);
+    if (o.side === "buy") {
+      const notional = remaining.mul(o.price);
+      exposure.total = exposure.total.plus(notional);
+      exposure.reservedCash = exposure.reservedCash.plus(notional);
+      add(exposure.byMarket, meta.get(o.asset_id)?.market_id, notional);
+      add(exposure.byEvent, meta.get(o.asset_id)?.event_id, notional);
+    } else {
+      add(exposure.reservedSharesByAsset, o.asset_id, remaining);
+    }
+  }
+  return external.length;
+}
+
 export async function collectExposure(q: Queryable, accountId: string): Promise<ExposureState> {
   const byMarket = new Map<string, Dec>();
   const byEvent = new Map<string, Dec>();

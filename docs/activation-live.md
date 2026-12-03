@@ -24,7 +24,7 @@ Si un seul élément manque, `POST /v1/admin/mode {"mode":"live"}` répond `423 
 | Signer = clé du propriétaire, ou expiration non renseignée ou proche | — | avertissement |
 
 ```bash
-curl -sS -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" http://127.0.0.1:18080/v1/admin/live-gate | jq
+dtr docker compose exec -T api node dist/cli/admin.js live-gate
 ```
 
 ## 2. Checklist humaine (non vérifiable par le code)
@@ -39,7 +39,6 @@ curl -sS -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" http://127.0.0
   - `max_total_exposure` et `max_daily_loss` bas ;
   - `max_orders_per_minute` / `per_day` bas ;
   - stratégies autorisées explicitement fournies par l'utilisateur.
-- [ ] Mode paper utilisé au préalable avec les mêmes limites ; ordres, annulations et notifications vérifiés.
 - [ ] Telegram opérationnel : `/status` répond ; alertes reçues dans `TELEGRAM_ALERT_CHAT_ID`.
 - [ ] Sauvegarde chiffrée récente **et** test de restauration réussi.
 - [ ] Supervision externe active (`/health/live`, `/health/worker`).
@@ -48,44 +47,35 @@ curl -sS -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" http://127.0.0
 
 ## 3. Activation
 
-1. Sur le serveur, dans `deploy/.env` :
-
-```dotenv
-DTRADER_LIVE_ALLOWED=true
-ELIGIBILITY_DECLARED_COUNTRY=<code ISO du pays de résidence>
-ELIGIBILITY_ATTESTED=true
-```
-
-2. Recréer les services :
+1. Sur le serveur, barrière live et pays de résidence déclaré. Le script valide la configuration puis recrée `api` et `worker` :
 
 ```bash
-dtr docker compose up -d --force-recreate api worker
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-env.sh DTRADER_LIVE_ALLOWED=true ELIGIBILITY_DECLARED_COUNTRY=<code ISO> ELIGIBILITY_ATTESTED=true --apply
 ```
 
-3. Vérifier `GET /v1/admin/live-gate` : `can_activate: true`, et lire les `warnings`.
-4. Activer, avec la confirmation obligatoire :
+2. Vérifier `live-gate` : `can_activate: true`, et lire les `warnings`.
+3. Activer, avec la confirmation obligatoire :
 
 ```bash
-curl -sS -X POST -H "Authorization: Bearer $(cat ~/.dtrader-admin-token)" -H 'Content-Type: application/json' -d '{"mode":"live","confirm":"ACTIVER-LIVE"}' http://127.0.0.1:18080/v1/admin/mode
+dtr docker compose exec -T api node dist/cli/admin.js mode live --confirm ACTIVER-LIVE
 ```
 
 Depuis Telegram : `/mode live`, puis `/confirm <code>`. Les prérequis sont réévalués à chaque fois.
 
-## 4. Premier ordre réel (manuel, surveillé)
+## 4. Premier ordre réel (suivi renforcé, aucun ordre de démonstration)
 
-1. Choisir un marché liquide de la whitelist, loin de sa date de fin.
-2. Passer **un** ordre LIMIT de taille minimale, **non marketable** : prix d'achat nettement sous le meilleur ask. Par Telegram (`/order …` puis `/confirm`) ou par l'API avec le token admin.
-3. Vérifier :
-   - réponse `201`, `state: "open"` ;
-   - `order_id` égal à `precomputed_order_hash`. Sinon une alerte `order_hash` est émise. Voir la question ouverte n° 5 de `docs/documentation-audit.md` ;
-   - l'ordre est visible sur polymarket.com ;
-   - `/v1/balance?account=live` montre la réservation.
-4. **Annuler** (`/cancel <client_order_id>`) : `cancel: "confirmed"`, `state: "cancelled"` ; la réservation est libérée après confirmation par Polymarket.
-5. Seulement ensuite, éventuellement, un ordre exécutable minimal, pour valider :
-   - fills, statuts de règlement (`matched` → `mined` → `confirmed`) ;
-   - positions ;
-   - notifications.
-6. Consigner les résultats (identifiants, horodatages) et répondre aux questions ouvertes de l'audit.
+DTrader ne crée **aucun** ordre pour « prouver » son fonctionnement. Le premier ordre réel est la première intention concrète, venant d'Instinct ou de vous, dans une stratégie autorisée et sous vos limites. Il est simplement suivi de près :
+
+1. Avant soumission : `GET /v1/market/{id}`, `GET /v1/price`. Vérifier tick, minimum, frais et `stale: false`.
+2. Après la réponse :
+   - `201` avec `state` `open`, `partially_filled` ou `filled` : l'ordre est **accepté**, ce qui ne veut pas dire exécuté ;
+   - `202` : issue **incertaine**, ne rien renvoyer et suivre ;
+   - comparer `order_id` et `precomputed_order_hash` (question ouverte n° 5 de l'audit). Une alerte `order_hash` est émise s'ils diffèrent.
+3. Suivi : `GET /v1/order/by-client-order-id/{id}` ou `/v1/events`, ordre visible sur polymarket.com, réservation visible dans `/v1/balance`.
+4. Statuts distincts : accepté → ouvert → partiellement exécuté → exécuté (fill `matched`) → **réglé** (`mined`, puis `confirmed`), ou annulé, expiré, incertain.
+   - Un ordre LIMIT peut ne jamais être exécuté.
+   - DTrader n'augmente **jamais** le prix pour forcer une exécution.
+5. Consigner identifiants et horodatages dans `docs/recette.md`.
 
 ## 5. Désactivation
 

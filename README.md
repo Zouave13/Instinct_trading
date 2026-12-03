@@ -76,6 +76,7 @@ Contrôles CI : `npm run lint`, `npm run typecheck`, `npm run openapi:check`, `n
 | [docs/securite.md](docs/securite.md) | Modèle de sécurité, secrets, scopes, pouvoirs réels du signer |
 | [docs/architecture.md](docs/architecture.md) | Architecture, décisions, états d'ordre, concurrence |
 | [docs/modele-paper.md](docs/modele-paper.md) | Modèle de simulation paper |
+| [docs/recette.md](docs/recette.md) | **Recette** : matrice implémenté / testé / connecté réellement, délais, journal du déploiement réel |
 | [docs/documentation-audit.md](docs/documentation-audit.md) | Audit documentaire Polymarket/Telegram, écarts, questions ouvertes |
 | [examples/](examples/) | `instinct.http` (requêtes), `verify-callback.mjs` (vérification HMAC, testée contre DTrader), `risk-config.example.json` |
 

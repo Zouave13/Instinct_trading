@@ -11,7 +11,7 @@ import { lockKey, withTransaction } from "../persistence/db.js";
 import { getSystemState } from "../persistence/system-state.js";
 import type { MarketDataPort, PostOrderOutcome, PreparedOrder, TradingPort } from "../polymarket/port.js";
 import { UncertainSubmissionError } from "../polymarket/port.js";
-import type { NormalizedMarket, OrderBookSnapshot } from "../polymarket/types.js";
+import type { NormalizedMarket, OrderBookSnapshot, UpstreamOrder } from "../polymarket/types.js";
 import { getActiveRiskConfig } from "../risk/config.js";
 import { evaluateRisk } from "../risk/engine.js";
 import type { Principal } from "../security/principals.js";
@@ -24,6 +24,7 @@ import {
   isActive,
   isTerminal,
   ledgerPositions,
+  addExternalOpenOrders,
   paperCash,
   presentOrder,
   recomputeOrder,
@@ -292,6 +293,7 @@ export class OrderService {
     // Soldes : réels (live) ou ledger (paper).
     let cash: Dec | null = null;
     let shares: Dec | null = null;
+    let walletOpenOrders: UpstreamOrder[] = [];
     if (mode === "live") {
       const t = this.deps.trading!;
       const gate = await this.deps.liveGate.evaluate();
@@ -306,6 +308,9 @@ export class OrderService {
         const b = await upstream(t.getConditionalBalance(input.asset_id, disc.protocol_version));
         shares = new D(b.balanceBase).div(1_000_000);
       }
+      // Ordres ouverts de TOUS les signers du wallet (y compris hors DTrader) : lecture obligatoire, sinon refus
+      // (fail-closed) plutôt qu'une exposition sous-estimée.
+      walletOpenOrders = await upstream(t.listWalletOpenOrders());
     }
 
     const cfg = await getActiveRiskConfig(this.db);
@@ -322,6 +327,7 @@ export class OrderService {
         shares = pos ? D.max(pos.size, 0) : new D(0);
       }
       const exposure = await collectExposure(c, row.account_id);
+      if (mode === "live") await addExternalOpenOrders(c, exposure, walletOpenOrders);
       const loss = await dailyLoss(c, row.account_id, this.deps.timezone);
       const risk = evaluateRisk({
         config: cfg.config,
