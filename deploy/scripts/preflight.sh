@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Inventaire du serveur en LECTURE SEULE (aucune modification, aucun redémarrage).
 # À exécuter sur le serveur avant toute installation ; joindre la sortie (sans secret) au suivi.
+# Usage : preflight.sh [domaine]   (ex. preflight.sh dtrader.exemple.fr : vérifie que le DNS pointe ici)
 set -uo pipefail
+domain="${1:-}"
 section() { printf '\n=== %s ===\n' "$1"; }
 
 section "Système"
@@ -39,6 +41,18 @@ else
 fi
 echo "Note : à notre connaissance Hetzner n'exploite pas de datacenter en Norvège ; une annonce « Norvège » doit être confirmée."
 
+section "Adresses et DNS"
+pub4=$(curl -fsS --max-time 2 http://169.254.169.254/hetzner/v1/metadata/public-ipv4 2>/dev/null || true)
+echo "IPv4 publique (métadonnées) : ${pub4:-inconnue}"
+ip -6 addr show scope global 2>/dev/null | grep -q inet6 && echo "IPv6 globale : configurée" || echo "IPv6 globale : absente"
+if [ -n "$domain" ]; then
+  a=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
+  aaaa=$(getent ahostsv6 "$domain" 2>/dev/null | awk '$1 ~ /:/ && $1 !~ /^::ffff:/ {print $1}' | sort -u | tr '\n' ' ')
+  echo "DNS $domain : A=${a:-aucun} AAAA=${aaaa:-aucun}"
+  if [ -n "$pub4" ] && echo " $a " | grep -q " $pub4 "; then echo "=> l'enregistrement A pointe vers ce serveur"; else echo "ATTENTION : l'enregistrement A ne pointe pas (encore) vers ce serveur"; fi
+  [ -z "$aaaa" ] || echo "ATTENTION : un enregistrement AAAA existe : il doit pointer vers CE serveur, sinon le certificat HTTPS peut échouer"
+fi
+
 section "Geoblock Polymarket vu depuis ce serveur (indicatif, ne prouve pas l'éligibilité de l'utilisateur)"
 curl -fsS --max-time 10 https://polymarket.com/api/geoblock 2>/dev/null | sed -E 's/"ip":"[^"]*"/"ip":"<masqué>"/' || echo "indisponible"
 echo
@@ -63,7 +77,17 @@ command -v nft >/dev/null && echo "nftables : $(nft list tables 2>/dev/null | wc
 echo "Rappel : Docker publie ses ports en contournant ufw ; DTrader ne publie que 80/443 (caddy) et 127.0.0.1:18080."
 
 section "SSH"
-sshd -T 2>/dev/null | grep -Ei '^(permitrootlogin|passwordauthentication|pubkeyauthentication|port) ' || echo "sshd -T nécessite sudo"
+sshd -T 2>/dev/null | grep -Ei '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication|port) ' || echo "sshd -T nécessite sudo"
+# Nombre et type des clés autorisées (jamais leur contenu ni leur commentaire).
+for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do
+  [ -r "$f" ] && echo "Clés autorisées $f : $(grep -cE '^(ssh-|ecdsa-|sk-)' "$f") ($(awk '/^(ssh-|ecdsa-|sk-)/{print $1}' "$f" | sort | uniq -c | xargs))"
+done
+echo "Utilisateurs du groupe sudo : $(getent group sudo | cut -d: -f4)"
+
+section "Mises à jour"
+uu=$(systemctl is-enabled unattended-upgrades 2>/dev/null); echo "unattended-upgrades : ${uu:-absent}"
+[ -f /var/run/reboot-required ] && echo "Redémarrage requis par des mises à jour : OUI" || echo "Redémarrage requis par des mises à jour : non"
+echo "Paquets à mettre à jour : $(apt list --upgradable 2>/dev/null | grep -c upgradable)"
 
 section "Outils requis"
-for t in git openssl age curl; do printf '  %-8s %s\n' "$t" "$(command -v $t >/dev/null && echo présent || echo ABSENT)"; done
+for t in git openssl age curl jq rsync python3; do printf '  %-8s %s\n' "$t" "$(command -v $t >/dev/null && echo présent || echo ABSENT)"; done
