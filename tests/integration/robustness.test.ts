@@ -79,6 +79,21 @@ describe("robustesse : états, concurrence, exclusivité", () => {
       expect(second.statusCode).toBe(201);
     });
 
+    it("solde live : les ordres ouverts hors DTrader réduisent le disponible ; lecture impossible => disponible inconnu (null)", async () => {
+      await setup();
+      t.externalOpen = [{ order_id: "0x" + "e".repeat(64), condition_id: null, asset_id: "1111", side: "buy", price: "0.50", original_size: "20", size_matched: "4", status: "live", order_type: "GTC", created_at: null, expires_at: null, signer_address: null, maker_address: null }];
+      const r = await post(orderBody(await discover(h, token)));
+      expect(r.statusCode).toBe(201);
+      const b = (await h.app.inject({ method: "GET", url: "/v1/balance?account=live", headers: auth(token) })).json();
+      // 100 pUSD ; DTrader 4,5 réservés ; externe (20-4) × 0,50 = 8 => disponible 87,5.
+      expect(b).toMatchObject({ collateral: "100", reserved_by_open_orders: "4.5", committed_by_external_orders: "8", external_open_orders: 1, available: "87.5" });
+      t.failWalletOrders = true;
+      const u = (await h.app.inject({ method: "GET", url: "/v1/balance?account=live", headers: auth(token) })).json();
+      expect(u.collateral).toBe("100");
+      expect(u.committed_by_external_orders).toBeNull();
+      expect(u.available).toBeNull();
+    });
+
     it("geoblock indisponible : échec mis en cache 60 s (pas un appel sortant par /status)", async () => {
       await setup();
       let calls = 0;

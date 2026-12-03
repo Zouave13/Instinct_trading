@@ -146,7 +146,8 @@ export class TelegramCommands {
         const b = await s.accounts.balance(this.accountArg(args));
         const tag = b.simulated ? "[PAPER - fictif] " : "";
         if (b.status === "unavailable") return `Solde indisponible : ${"reason" in b ? b.reason : "n/d"}`;
-        return `${tag}Solde ${b.currency} : ${fmtNum(b.collateral)}\nRéservé (ordres actifs) : ${fmtNum(b.reserved_by_open_orders)}\nDisponible : ${fmtNum(b.available)}\nSource : ${b.source} @ ${b.as_of}${b.stale ? " (PÉRIMÉ)" : ""}`;
+        const ext = "committed_by_external_orders" in b ? `\nEngagé par ordres hors DTrader : ${b.committed_by_external_orders === null ? "inconnu (lecture impossible)" : `${b.committed_by_external_orders} (${b.external_open_orders} ordre(s))`}` : "";
+        return `${tag}Solde ${b.currency} : ${fmtNum(b.collateral)}\nRéservé (ordres DTrader actifs) : ${fmtNum(b.reserved_by_open_orders)}${ext}\nDisponible : ${fmtNum(b.available)}\nSource : ${b.source} @ ${b.as_of}${b.stale ? " (PÉRIMÉ)" : ""}`;
       }
       case "positions": {
         const p = await s.accounts.positions(this.accountArg(args));

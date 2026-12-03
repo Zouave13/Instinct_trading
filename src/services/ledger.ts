@@ -376,11 +376,10 @@ export async function ledgerPositions(q: Queryable, accountId: string): Promise<
  * aux engagements pour ne pas sous-estimer le risque. BUY : reliquat × prix en cash engagé et en exposition
  * (marché/événement si l'asset est connu) ; SELL : parts engagées. Retourne le nombre d'ordres externes pris en compte.
  */
-export async function addExternalOpenOrders(q: Queryable, exposure: ExposureState, upstreamOpen: UpstreamOrder[]): Promise<number> {
+/** Ordres ouverts du wallet qui ne sont PAS des ordres DTrader (reconnus par order_id ou hash pré-calculé). */
+export async function externalOpenOrders(q: Queryable, upstreamOpen: UpstreamOrder[]): Promise<UpstreamOrder[]> {
   const ids = upstreamOpen.map((o) => o.order_id).filter((x) => x.length > 0);
-  if (ids.length === 0) return 0;
-  // Un ordre DTrader encore « unknown » n'a pas toujours d'order_id confirmé : il est reconnu par son hash
-  // pré-calculé (sinon il serait compté deux fois : réservation locale + ordre « externe »).
+  if (ids.length === 0) return [];
   const lowered = ids.map((x) => x.toLowerCase());
   const known = new Set(
     (
@@ -391,7 +390,23 @@ export async function addExternalOpenOrders(q: Queryable, exposure: ExposureStat
       )
     ).rows.map((r) => r.k)
   );
-  const external = upstreamOpen.filter((o) => o.order_id && !known.has(o.order_id.toLowerCase()));
+  return upstreamOpen.filter((o) => o.order_id && !known.has(o.order_id.toLowerCase()));
+}
+
+/** Cash engagé par des BUY ouverts hors DTrader (reliquat × prix), en décimal exact. */
+export function externalBuyCommitment(external: UpstreamOrder[]): Dec {
+  let total = new D(0);
+  for (const o of external) {
+    if (o.side !== "buy" || !isDecimalString(o.original_size) || !isDecimalString(o.size_matched) || !isDecimalString(o.price)) continue;
+    total = total.plus(D.max(new D(o.original_size).minus(o.size_matched), 0).mul(o.price));
+  }
+  return total;
+}
+
+export async function addExternalOpenOrders(q: Queryable, exposure: ExposureState, upstreamOpen: UpstreamOrder[]): Promise<number> {
+  // Un ordre DTrader encore « unknown » n'a pas toujours d'order_id confirmé : il est reconnu par son hash
+  // pré-calculé (sinon il serait compté deux fois : réservation locale + ordre « externe »).
+  const external = await externalOpenOrders(q, upstreamOpen);
   if (external.length === 0) return 0;
   const meta = new Map(
     (await q.query<{ asset_id: string; market_id: string; event_id: string | null }>(

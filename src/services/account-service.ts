@@ -4,7 +4,7 @@ import type { Db } from "../persistence/db.js";
 import { getSystemState } from "../persistence/system-state.js";
 import type { MarketDataPort, TradingPort } from "../polymarket/port.js";
 import { UpstreamUnavailableError } from "../polymarket/port.js";
-import { ledgerPositions, paperCash, presentOrder } from "./ledger.js";
+import { externalBuyCommitment, externalOpenOrders, ledgerPositions, paperCash, presentOrder } from "./ledger.js";
 import type { OrderRow } from "./ledger.js";
 
 export type AccountSelector = "paper" | "live" | undefined;
@@ -96,6 +96,17 @@ export class AccountService {
       };
     }
     const r = await this.reserved(acc.id);
+    // Ordres ouverts hors DTrader (site, autre outil) : ils engagent aussi du cash. Lecture impossible =>
+    // engagement et disponible INCONNUS (null), jamais surestimés.
+    let externalCommitted: InstanceType<typeof D> | null = null;
+    let externalCount: number | null = null;
+    try {
+      const ext = await externalOpenOrders(this.db, await this.trading.listWalletOpenOrders());
+      externalCommitted = externalBuyCommitment(ext);
+      externalCount = ext.length;
+    } catch (err) {
+      if (!(err instanceof UpstreamUnavailableError)) throw err;
+    }
     try {
       const b = await this.trading.getCollateralBalance();
       const collateral = fromBaseUnits(b.balanceBase, 6);
@@ -114,7 +125,9 @@ export class AccountService {
         currency: "pUSD",
         collateral,
         reserved_by_open_orders: r.cash.toFixed(),
-        available: new D(collateral).minus(r.cash).toFixed(),
+        committed_by_external_orders: externalCommitted === null ? null : externalCommitted.toFixed(),
+        external_open_orders: externalCount,
+        available: externalCommitted === null ? null : new D(collateral).minus(r.cash).minus(externalCommitted).toFixed(),
         allowances,
         source: "polymarket_clob_balance_allowance",
         as_of: now,
