@@ -1,0 +1,111 @@
+import type { Logger } from "../observability/logger.js";
+import type { Db } from "../persistence/db.js";
+import type { TelegramClient } from "../telegram/client.js";
+import type { TelegramCommands } from "../telegram/commands.js";
+import { setHealth } from "./health.js";
+
+/**
+ * File Telegram entrante (updates persistés par le webhook ou le polling de dev) et sortante (outbox).
+ * Chaque update est traité au plus une fois avec succès (statut persistant) ; réessais bornés.
+ */
+export class TelegramWorker {
+  constructor(
+    private readonly deps: { db: Db; client: TelegramClient; commands: TelegramCommands; logger: Logger }
+  ) {}
+
+  async processUpdates(max = 20): Promise<number> {
+    const { db } = this.deps;
+    const { rows } = await db.query<{ update_id: string; payload: Record<string, unknown>; attempts: number }>(
+      `UPDATE telegram_updates SET status = 'processing', attempts = attempts + 1, locked_until = now() + interval '2 minutes'
+        WHERE update_id IN (
+          SELECT update_id FROM telegram_updates
+           WHERE (status = 'pending' OR (status = 'processing' AND locked_until < now())) AND attempts < 5
+           ORDER BY update_id LIMIT $1 FOR UPDATE SKIP LOCKED)
+        RETURNING update_id, payload, attempts`,
+      [max]
+    );
+    for (const r of rows) {
+      const msg = r.payload.message as { chat?: { id?: unknown }; from?: { id?: unknown }; text?: unknown } | undefined;
+      const chatId = msg?.chat?.id;
+      const userId = msg?.from?.id;
+      const text = msg?.text;
+      if (typeof chatId !== "number" || typeof userId !== "number" || typeof text !== "string") {
+        await db.query("UPDATE telegram_updates SET status = 'ignored', processed_at = now() WHERE update_id = $1", [r.update_id]);
+        continue;
+      }
+      try {
+        const reply = await this.deps.commands.handle({ updateId: Number(r.update_id), chatId: String(chatId), userId: String(userId), text: text.slice(0, 1000) });
+        if (reply === null) {
+          await db.query("UPDATE telegram_updates SET status = 'ignored', processed_at = now() WHERE update_id = $1", [r.update_id]);
+          continue;
+        }
+        // Réponse via l'outbox (dédoublonnée par update_id) puis marquage « done » dans la même transaction logique.
+        await db.query(
+          `INSERT INTO telegram_outbox (chat_id, text, dedupe_key) VALUES ($1, $2, $3) ON CONFLICT (dedupe_key) DO NOTHING`,
+          [String(chatId), reply.slice(0, 4000), `reply:${r.update_id}`]
+        );
+        await db.query("UPDATE telegram_updates SET status = 'done', processed_at = now(), error = NULL WHERE update_id = $1", [r.update_id]);
+      } catch (err) {
+        this.deps.logger.error({ err, update_id: r.update_id }, "traitement d'un update Telegram en échec");
+        await db.query(
+          `UPDATE telegram_updates SET status = CASE WHEN attempts >= 5 THEN 'failed' ELSE 'pending' END, error = $2, locked_until = NULL WHERE update_id = $1`,
+          [r.update_id, err instanceof Error ? err.name : "erreur"]
+        );
+      }
+    }
+    return rows.length;
+  }
+
+  async sendOutbox(max = 20): Promise<number> {
+    const { db, client } = this.deps;
+    const { rows } = await db.query<{ id: string; chat_id: string; text: string; attempts: number }>(
+      `SELECT id, chat_id, text, attempts FROM telegram_outbox WHERE status = 'pending' AND next_attempt_at <= now() ORDER BY id LIMIT $1`,
+      [max]
+    );
+    let sent = 0;
+    for (const m of rows) {
+      try {
+        await client.sendMessage(m.chat_id, m.text);
+        await db.query("UPDATE telegram_outbox SET status = 'sent', sent_at = now(), attempts = attempts + 1 WHERE id = $1", [m.id]);
+        sent++;
+      } catch (err) {
+        const attempts = m.attempts + 1;
+        await db.query(
+          `UPDATE telegram_outbox SET attempts = $2, last_error = $3, status = CASE WHEN $2 >= 8 THEN 'failed' ELSE 'pending' END,
+                  next_attempt_at = now() + make_interval(secs => LEAST(600, 5 * power(2, $2)))
+            WHERE id = $1`,
+          [m.id, attempts, err instanceof Error ? err.name : "erreur"]
+        );
+      }
+    }
+    return sent;
+  }
+
+  /** Mode développement : long polling. Refuse de démarrer si un webhook est configuré (jamais les deux). */
+  async pollOnce(): Promise<number> {
+    const { db, client } = this.deps;
+    const { rows } = await db.query<{ max: string | null }>("SELECT MAX(update_id) AS max FROM telegram_updates");
+    const offset = rows[0]!.max ? Number(rows[0]!.max) + 1 : 0;
+    const updates = await client.getUpdates(offset, 25);
+    for (const u of updates) {
+      await db.query("INSERT INTO telegram_updates (update_id, payload) VALUES ($1, $2) ON CONFLICT DO NOTHING", [u.update_id, JSON.stringify(u)]);
+    }
+    return updates.length;
+  }
+
+  async checkWebhook(expectedUrl: string | null): Promise<void> {
+    try {
+      const info = await this.deps.client.getWebhookInfo();
+      const ok = expectedUrl ? info.url === expectedUrl : info.url === "";
+      await setHealth(this.deps.db, "telegram_webhook", ok && !info.last_error_message ? "ok" : "degraded", {
+        url_matches: ok,
+        pending_update_count: info.pending_update_count,
+        last_error_date: info.last_error_date ?? null,
+        last_error_message: info.last_error_message ? info.last_error_message.slice(0, 200) : null
+      });
+    } catch (err) {
+      this.deps.logger.warn({ err }, "getWebhookInfo en échec");
+      await setHealth(this.deps.db, "telegram_webhook", "error", {});
+    }
+  }
+}

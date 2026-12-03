@@ -1,0 +1,157 @@
+import { bootstrap } from "./bootstrap.js";
+import { ensureTelegramPrincipal } from "./security/principals.js";
+import { GrammyTelegramClient } from "./telegram/client.js";
+import { TelegramCommands } from "./telegram/commands.js";
+import { CallbackDelivery } from "./workers/callbacks.js";
+import { setHealth } from "./workers/health.js";
+import { MarketWatch } from "./workers/market-watch.js";
+import { PaperEngine } from "./workers/paper-engine.js";
+import { snapshotPaperPortfolio } from "./workers/portfolio.js";
+import { PriceAlerts } from "./workers/price-alerts.js";
+import { Reconciler } from "./workers/reconciler.js";
+import { maybeSendNoonReport } from "./workers/report.js";
+import { TelegramWorker } from "./workers/telegram-worker.js";
+import { TELEGRAM_WEBHOOK_PATH } from "./api/routes/telegram-webhook.js";
+
+const rt = await bootstrap("worker");
+const { db, logger, config, services } = rt;
+
+// Instance unique : verrou consultatif de session tenu pendant toute la vie du worker.
+const lockClient = await db.connect();
+const { rows } = await lockClient.query<{ ok: boolean }>("SELECT pg_try_advisory_lock(hashtextextended('dtrader-worker', 0)) AS ok");
+if (!rows[0]?.ok) {
+  logger.error("un autre worker DTrader est déjà actif : arrêt");
+  lockClient.release();
+  await db.end();
+  process.exit(1);
+}
+
+let stopping = false;
+const timers: NodeJS.Timeout[] = [];
+const running = new Set<Promise<unknown>>();
+
+function every(name: string, seconds: number, fn: () => Promise<unknown>, runAtStart = true) {
+  let busy = false;
+  const tick = () => {
+    if (stopping || busy) return;
+    busy = true;
+    const p = fn()
+      .catch(async (err) => {
+        logger.error({ err, job: name }, "tâche périodique en échec");
+        await setHealth(db, name, "error", {}).catch(() => undefined);
+      })
+      .finally(() => {
+        busy = false;
+        running.delete(p);
+      });
+    running.add(p);
+  };
+  timers.push(setInterval(tick, seconds * 1000));
+  if (runAtStart) tick();
+}
+
+// Reprise après arrêt : aucune resoumission.
+const recovered = await services.orders.recoverInterrupted(120);
+logger.info(recovered, "reprise au démarrage effectuée");
+
+const paper = new PaperEngine(db, rt.marketData, services.notifier, logger);
+every("paper_engine", config.WORKER_RECONCILE_INTERVAL_SECONDS, async () => {
+  await paper.tick();
+  await setHealth(db, "paper_engine", "ok");
+});
+every("paper_portfolio", 300, () => snapshotPaperPortfolio(db, rt.marketData));
+
+if (rt.trading) {
+  const reconciler = new Reconciler({ db, trading: rt.trading, market: rt.marketData, notifier: services.notifier, logger, unknownAlertAfterSeconds: config.UNKNOWN_ORDER_ALERT_AFTER_SECONDS });
+  every("reconciler", config.WORKER_RECONCILE_INTERVAL_SECONDS, () => reconciler.run());
+  every("live_snapshot", 300, async () => {
+    await reconciler.snapshot();
+    await setHealth(db, "live_snapshot", "ok");
+  });
+} else {
+  await setHealth(db, "reconciler", "disabled", { reason: "signer non configuré" });
+}
+
+const alerts = new PriceAlerts({ db, market: rt.marketData, notifier: services.notifier, logger });
+every("price_alerts", config.WORKER_PRICE_SAMPLE_INTERVAL_SECONDS, async () => {
+  const r = await alerts.run();
+  await setHealth(db, "price_alerts", "ok", r);
+});
+const watch = new MarketWatch({ db, market: rt.marketData, notifier: services.notifier, logger });
+every("market_watch", 300, async () => {
+  const r = await watch.run();
+  await setHealth(db, "market_watch", "ok", r);
+});
+
+every("noon_report", 60, async () => {
+  const r = await maybeSendNoonReport(db, services);
+  if (r === "not_configured") await setHealth(db, "noon_report", "disabled", { reason: "REPORT_TIMEZONE non configuré" });
+});
+
+if (config.CALLBACK_URL && config.secrets.callbackSecret) {
+  const cb = new CallbackDelivery({ db, url: config.CALLBACK_URL, secret: config.secrets.callbackSecret, allowPrivate: config.CALLBACK_ALLOW_PRIVATE_DESTINATIONS, notifier: services.notifier, logger });
+  every("callbacks", 5, async () => {
+    const r = await cb.deliverBatch();
+    await setHealth(db, "callbacks", r.failed > 0 ? "degraded" : "ok", r);
+  });
+} else {
+  await setHealth(db, "callbacks", "disabled", { reason: "CALLBACK_URL non configurée (GET /v1/events disponible)" });
+}
+
+if (config.TELEGRAM_MODE !== "disabled" && config.secrets.telegramBotToken) {
+  const client = new GrammyTelegramClient(config.secrets.telegramBotToken);
+  const principal = await ensureTelegramPrincipal(db);
+  const commands = new TelegramCommands({ db, services, principal, allowedUserIds: config.TELEGRAM_ALLOWED_USER_IDS, allowedChatIds: config.TELEGRAM_ALLOWED_CHAT_IDS });
+  const tg = new TelegramWorker({ db, client, commands, logger });
+  every("telegram_updates", 1, () => tg.processUpdates(), true);
+  every("telegram_outbox", 2, () => tg.sendOutbox(), true);
+  const expected = config.TELEGRAM_MODE === "webhook" && config.PUBLIC_BASE_URL ? new URL(TELEGRAM_WEBHOOK_PATH, config.PUBLIC_BASE_URL).toString() : null;
+  every("telegram_webhook_check", 300, () => tg.checkWebhook(expected));
+  if (config.TELEGRAM_MODE === "polling") {
+    if (config.NODE_ENV === "production") {
+      logger.error("TELEGRAM_MODE=polling refusé en production (utiliser le webhook)");
+    } else {
+      const info = await client.getWebhookInfo();
+      if (info.url) {
+        logger.error("un webhook Telegram est configuré : polling refusé (jamais les deux en parallèle)");
+      } else {
+        const loop = async () => {
+          while (!stopping) {
+            try {
+              await tg.pollOnce();
+            } catch (err) {
+              logger.warn({ err }, "polling Telegram en échec");
+              await new Promise((r) => setTimeout(r, 5000));
+            }
+          }
+        };
+        running.add(loop());
+      }
+    }
+  }
+} else {
+  await setHealth(db, "telegram", "disabled", {});
+}
+
+every("housekeeping", 3600, async () => {
+  await db.query("DELETE FROM discovery_refs WHERE expires_at < now() - interval '7 days'");
+  await db.query("DELETE FROM telegram_pending_actions WHERE expires_at < now() - interval '1 day'");
+  await db.query("DELETE FROM telegram_updates WHERE status IN ('done','ignored') AND received_at < now() - interval '30 days'");
+});
+every("worker_heartbeat", 30, () => setHealth(db, "worker", "ok", { pid: process.pid }));
+
+async function shutdown(signal: string) {
+  if (stopping) return;
+  stopping = true;
+  logger.info({ signal }, "arrêt gracieux du worker");
+  for (const t of timers) clearInterval(t);
+  const timeout = new Promise((r) => setTimeout(r, 20_000));
+  await Promise.race([Promise.allSettled([...running]), timeout]);
+  await setHealth(db, "worker", "disabled", { reason: "arrêt" }).catch(() => undefined);
+  lockClient.release();
+  await db.end();
+  process.exit(0);
+}
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
+logger.info("worker DTrader démarré");

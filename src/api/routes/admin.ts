@@ -29,6 +29,13 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AppDeps): void {
     const b = parseInput(PauseBody, req.body ?? {}, "corps");
     return { state: await s.admin.pause(actor, b.reason ?? null), request_id: String(req.id) };
   });
+  // Pause protectrice accessible au scope « cancel » (Instinct) : elle ne fait que RESTREINDRE le trading.
+  // La reprise (/admin/resume) reste réservée à l'admin.
+  app.post("/pause", async (req) => {
+    const actor = actorFor(req, "cancel");
+    const b = parseInput(PauseBody, req.body ?? {}, "corps");
+    return { state: await s.admin.pause(actor, b.reason ?? null), request_id: String(req.id) };
+  });
   app.post("/admin/resume", async (req) => {
     const actor = actorFor(req, "admin");
     return { state: await s.admin.resume(actor), request_id: String(req.id) };
