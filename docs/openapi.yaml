@@ -874,6 +874,26 @@ paths:
           content:
             application/json:
               schema: { type: object, properties: { status: { const: unavailable } } }
+  /health/worker:
+    get:
+      operationId: healthWorker
+      tags: [sante]
+      summary: Sonde du worker pour une supervision externe (heartbeat de moins de 120 s).
+      description: |
+        Sans authentification, sans information sensible. 503 si le worker (réconciliation, Telegram,
+        alertes, callbacks) ne publie plus son heartbeat : il ne peut alors plus alerter lui-même.
+      security: []
+      responses:
+        "200":
+          description: Worker actif.
+          content:
+            application/json:
+              schema: { type: object, properties: { status: { const: ok } } }
+        "503":
+          description: Heartbeat absent ou trop ancien, ou base indisponible.
+          content:
+            application/json:
+              schema: { type: object, properties: { status: { enum: [stale, unavailable] } } }
   /telegram/webhook:
     post:
       operationId: telegramWebhook

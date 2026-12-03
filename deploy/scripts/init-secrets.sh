@@ -32,6 +32,9 @@ done
 chmod 600 secrets/*
 if [ "$(id -u)" = "0" ]; then
   chown 10001:10001 secrets/*
+  # Le dossier appartient au propriétaire de deploy/ (utilisateur de service) : il peut vérifier la présence
+  # des fichiers sans pouvoir les lire (fichiers 600 appartenant à l'utilisateur des conteneurs).
+  chown "$(stat -c %u:%g .)" secrets
 else
   echo "ATTENTION : exécuter « sudo chown 10001:10001 deploy/secrets/* » (lecture par les conteneurs non-root)."
 fi

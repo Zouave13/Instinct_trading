@@ -4,7 +4,7 @@ import { ensureTelegramPrincipal } from "./security/principals.js";
 import { GrammyTelegramClient } from "./telegram/client.js";
 import { TelegramCommands } from "./telegram/commands.js";
 import { CallbackDelivery } from "./workers/callbacks.js";
-import { setHealth } from "./workers/health.js";
+import { clearJobError, HealthWatch, setHealth, setJobError } from "./workers/health.js";
 import { MarketWatch } from "./workers/market-watch.js";
 import { PaperEngine } from "./workers/paper-engine.js";
 import { snapshotPaperPortfolio } from "./workers/portfolio.js";
@@ -35,13 +35,21 @@ const running = new Set<Promise<unknown>>();
 
 function every(name: string, seconds: number, fn: () => Promise<unknown>, runAtStart = true) {
   let busy = false;
+  let failed = false;
   const tick = () => {
     if (stopping || busy) return;
     busy = true;
     const p = fn()
+      .then(async () => {
+        if (failed) {
+          failed = false;
+          await clearJobError(db, name).catch(() => undefined);
+        }
+      })
       .catch(async (err) => {
+        failed = true;
         logger.error({ err, job: name }, "tâche périodique en échec");
-        await setHealth(db, name, "error", {}).catch(() => undefined);
+        await setJobError(db, name).catch(() => undefined);
       })
       .finally(() => {
         busy = false;
@@ -141,6 +149,9 @@ every("housekeeping", 3600, async () => {
   await db.query("DELETE FROM telegram_pending_actions WHERE expires_at < now() - interval '1 day'");
   await db.query("DELETE FROM telegram_updates WHERE status IN ('done','ignored') AND received_at < now() - interval '30 days'");
 });
+// Alerte Telegram + événement system.degraded sur dégradation durable d'un composant, puis rétablissement.
+const healthWatch = new HealthWatch({ db, notifier: services.notifier });
+every("health_watch", 60, () => healthWatch.check(), false);
 every("worker_heartbeat", 30, async () => {
   await setHealth(db, "worker", "ok", { pid: process.pid });
   // Fichier de vie local pour le healthcheck du conteneur (aucune donnée sensible).

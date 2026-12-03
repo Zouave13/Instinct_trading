@@ -15,7 +15,7 @@
 		-Server
 	}
 
-	@dtrader path /v1/* /telegram/webhook /health/live
+	@dtrader path /v1/* /telegram/webhook /health/live /health/worker
 	handle @dtrader {
 		reverse_proxy api:8080
 	}

@@ -10,7 +10,10 @@ case "$name" in
   *) echo "Usage : $0 telegram_bot_token|polymarket_signer_key|callback_secret|telegram_webhook_secret" >&2; exit 2 ;;
 esac
 umask 077
-mkdir -p secrets
+if [ ! -d secrets ]; then
+  mkdir -p secrets
+  if [ "$(id -u)" = "0" ]; then chown "$(stat -c %u:%g .)" secrets; fi
+fi
 IFS= read -r -s -p "Valeur de $name (saisie masquée) : " value
 echo
 if [ -z "$value" ]; then echo "Valeur vide : rien n'est modifié." >&2; exit 1; fi
