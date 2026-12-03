@@ -37,7 +37,7 @@ export class MarketWatch {
           const id = await notifier.emit(db, "oracle.dispute_detected", { ...base, uma_resolution_status: uma || null, was_disputed: res?.was_disputed ?? null }, `dispute:${market_id}`);
           if (id) {
             events++;
-            await notifier.telegram(db, `LITIGE oracle détecté sur le marché ${market_id} (statut ${uma || "n/d"}).`, `tg:dispute:${market_id}`);
+            await notifier.telegram(db, `LITIGE oracle détecté sur le marché ${market_id} (statut ${uma || "n/d"}).`, `tg:dispute:${market_id}`, { priority: "alerte" });
           }
         }
         if (resolved) {

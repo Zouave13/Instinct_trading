@@ -42,7 +42,7 @@ export class AdminService {
     await withTransaction(this.deps.db, async (c) => {
       await setMode(c, mode, actor.label);
       await audit(c, { principalId: actor.principal.id, actor: actor.label, action: "system.mode", requestId: actor.requestId, details: { from: before.mode, to: mode } });
-      await this.deps.notifier.telegram(c, `Mode DTrader : ${before.mode} -> ${mode} (par ${actor.label})`, null);
+      await this.deps.notifier.telegram(c, `Mode DTrader : ${before.mode} -> ${mode} (par ${actor.label})`, null, { priority: "alerte" });
     });
     return getSystemState(this.deps.db);
   }
@@ -54,7 +54,7 @@ export class AdminService {
       await setPaused(c, true, reason ?? "pause manuelle", actor.label);
       await audit(c, { principalId: actor.principal.id, actor: actor.label, action: "system.pause", requestId: actor.requestId, details: { reason } });
       await this.deps.notifier.emit(c, "risk.triggered", { rule: "manual_pause", message: "Trading mis en pause", by: actor.label, reason }, null);
-      await this.deps.notifier.telegram(c, `PAUSE activée par ${actor.label}${reason ? ` : ${reason}` : ""}. Les ordres ouverts ne sont PAS annulés (utiliser /cancel_all).`, null);
+      await this.deps.notifier.telegram(c, `PAUSE activée par ${actor.label}${reason ? ` : ${reason}` : ""}. Les ordres ouverts ne sont PAS annulés (utiliser /cancel_all).`, null, { priority: "alerte" });
     });
     return getSystemState(this.deps.db);
   }
@@ -64,7 +64,7 @@ export class AdminService {
     await withTransaction(this.deps.db, async (c) => {
       await setPaused(c, false, null, actor.label);
       await audit(c, { principalId: actor.principal.id, actor: actor.label, action: "system.resume", requestId: actor.requestId });
-      await this.deps.notifier.telegram(c, `Reprise du trading par ${actor.label}.`, null);
+      await this.deps.notifier.telegram(c, `Reprise du trading par ${actor.label}.`, null, { priority: "alerte" });
     });
     return getSystemState(this.deps.db);
   }
@@ -82,7 +82,7 @@ export class AdminService {
     const version = await withTransaction(this.deps.db, async (c) => {
       const v = await saveRiskConfig(c, parsed.data as RiskConfig, actor.label, comment);
       await audit(c, { principalId: actor.principal.id, actor: actor.label, action: "risk.config_saved", requestId: actor.requestId, details: { version: v, comment } });
-      await this.deps.notifier.telegram(c, `Configuration de risque v${v} enregistrée par ${actor.label}.`, null);
+      await this.deps.notifier.telegram(c, `Configuration de risque v${v} enregistrée par ${actor.label}.`, null, { priority: "alerte" });
       return v;
     });
     return { version };

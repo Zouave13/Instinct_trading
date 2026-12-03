@@ -39,14 +39,56 @@ export class Notifier {
     return rows[0]?.event_id ?? null;
   }
 
-  /** Message Telegram vers le chat d'alerte configuré (texte brut, jamais de secret). */
-  async telegram(q: Queryable, text: string, dedupeKey: string | null, chatId?: string): Promise<void> {
-    const target = chatId ?? this.opts.alertChatId;
-    if (!target) return;
+  /**
+   * Message Telegram vers le chat d'alerte configuré (texte brut, jamais de secret).
+   * Priorité d'envoi : « alerte » (santé, réconciliation, ordre incertain, actions d'administration) avant
+   * « info » (rapports, marchés, réponses aux commandes) avant « ordre » (cycle de vie des ordres).
+   * Rafale : au-delà de TELEGRAM_ORDER_FLOOD_THRESHOLD notifications d'ordres en attente pour le chat, les
+   * notifications d'ordres « regroupables » ne sont plus mises en file une par une ; un seul message de
+   * synthèse par minute le signale (la source de vérité reste /orders, /fills et GET /v1/events). Les
+   * alertes, les exécutions (fills) et les réponses ne sont jamais regroupées.
+   */
+  async telegram(
+    q: Queryable,
+    text: string,
+    dedupeKey: string | null,
+    opts: { chatId?: string; priority?: TelegramPriority; coalescible?: boolean } = {}
+  ): Promise<"queued" | "coalesced" | "skipped"> {
+    const target = opts.chatId ?? this.opts.alertChatId;
+    if (!target) return "skipped";
+    const priority = TELEGRAM_PRIORITY[opts.priority ?? "info"];
+    if (opts.coalescible && priority === TELEGRAM_PRIORITY.ordre) {
+      const { rows } = await q.query<{ n: number }>(
+        `SELECT COUNT(*)::int AS n FROM telegram_outbox WHERE status = 'pending' AND chat_id = $1 AND priority = $2`,
+        [target, priority]
+      );
+      if ((rows[0]?.n ?? 0) >= TELEGRAM_ORDER_FLOOD_THRESHOLD) {
+        const minute = new Date().toISOString().slice(0, 16);
+        await q.query(
+          `INSERT INTO telegram_outbox (chat_id, text, dedupe_key, priority) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (dedupe_key) DO NOTHING`,
+          [
+            target,
+            `Rafale d'ordres (${minute.replace("T", " ")} UTC) : plus de ${TELEGRAM_ORDER_FLOOD_THRESHOLD} notifications d'ordres en attente d'envoi. ` +
+              "Les notifications suivantes (reçu, ouvert, rejeté, annulé, expiré) sont regroupées ; les exécutions et les alertes restent envoyées. " +
+              "Détail : /orders, /fills. Si la rafale n'est pas voulue : /pause.",
+            `tg:flood:${target}:${minute}`,
+            TELEGRAM_PRIORITY.info
+          ]
+        );
+        return "coalesced";
+      }
+    }
     await q.query(
-      `INSERT INTO telegram_outbox (chat_id, text, dedupe_key) VALUES ($1, $2, $3)
+      `INSERT INTO telegram_outbox (chat_id, text, dedupe_key, priority) VALUES ($1, $2, $3, $4)
        ON CONFLICT (dedupe_key) DO NOTHING`,
-      [target, text.slice(0, 4000), dedupeKey]
+      [target, text.slice(0, 4000), dedupeKey, priority]
     );
+    return "queued";
   }
 }
+
+export type TelegramPriority = "alerte" | "info" | "ordre";
+export const TELEGRAM_PRIORITY: Record<TelegramPriority, number> = { alerte: 0, info: 1, ordre: 2 };
+/** Nombre de notifications d'ordres en attente (par chat) au-delà duquel elles sont regroupées. */
+export const TELEGRAM_ORDER_FLOOD_THRESHOLD = 20;

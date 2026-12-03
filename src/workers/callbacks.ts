@@ -93,7 +93,7 @@ export class CallbackDelivery {
         [ev.event_id, attempts, error.slice(0, 200), dead ? "dead" : "pending", Math.min(3600, 10 * 2 ** attempts)]
       );
       if (dead) {
-        await this.deps.notifier.telegram(db, `Callback Instinct en file morte (${ev.type}, ${ev.event_id}) : ${error.slice(0, 100)}`, `tg:dead:${ev.event_id}`);
+        await this.deps.notifier.telegram(db, `Callback Instinct en file morte (${ev.type}, ${ev.event_id}) : ${error.slice(0, 100)}`, `tg:dead:${ev.event_id}`, { priority: "alerte" });
       }
     }
     return { delivered, failed };

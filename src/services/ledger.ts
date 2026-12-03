@@ -195,7 +195,13 @@ export async function transition(
     const p = presentOrder(updated);
     await notifier.emit(q, "order.updated", { order: p, previous_state: order.state }, `order:${order.id}:${to}`);
     // « validated » est une étape interne (réservation) : pas de message Telegram dédié.
-    if (to !== "validated") await notifier.telegram(q, formatOrderNotification(p, order.state), `tg:order:${order.id}:${to}`);
+    // Priorité : ordre incertain = alerte ; exécutions jamais regroupées ; autres étapes regroupables en rafale.
+    if (to !== "validated") {
+      await notifier.telegram(q, formatOrderNotification(p, order.state), `tg:order:${order.id}:${to}`, {
+        priority: to === "unknown" ? "alerte" : "ordre",
+        coalescible: to !== "unknown" && to !== "filled" && to !== "partially_filled"
+      });
+    }
   }
   return updated;
 }

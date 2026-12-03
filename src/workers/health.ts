@@ -65,11 +65,11 @@ export class HealthWatch {
         if (BAD.has(cur.status) && cur.alerted_status !== cur.status) {
           const key = `health:${r.component}:${cur.status}:${since}`;
           await this.deps.notifier.emit(c, "system.degraded", { component: r.component, status: cur.status, since }, key);
-          await this.deps.notifier.telegram(c, `ALERTE santé : composant « ${r.component} » en état ${cur.status} depuis ${since}. Voir /status.`, key);
+          await this.deps.notifier.telegram(c, `ALERTE santé : composant « ${r.component} » en état ${cur.status} depuis ${since}. Voir /status.`, key, { priority: "alerte" });
           await c.query("UPDATE component_health SET alerted_status = status WHERE component = $1", [r.component]);
           alerted++;
         } else if (!BAD.has(cur.status) && cur.alerted_status !== null) {
-          await this.deps.notifier.telegram(c, `Rétabli : composant « ${r.component} » en état ${cur.status}.`, `health:${r.component}:recovered:${since}`);
+          await this.deps.notifier.telegram(c, `Rétabli : composant « ${r.component} » en état ${cur.status}.`, `health:${r.component}:recovered:${since}`, { priority: "alerte" });
           await c.query("UPDATE component_health SET alerted_status = NULL WHERE component = $1", [r.component]);
           recovered++;
         }

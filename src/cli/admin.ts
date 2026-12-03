@@ -51,6 +51,7 @@ try {
                                  FROM component_health ORDER BY component`)).map((r) => (r as { l: string }).l),
         queues: (await q(`SELECT
             (SELECT COUNT(*) FROM telegram_outbox WHERE status = 'pending')::int AS telegram_en_attente,
+            (SELECT COUNT(*) FROM telegram_outbox WHERE status = 'pending' AND priority = 0)::int AS telegram_alertes_en_attente,
             (SELECT COUNT(*) FROM telegram_outbox WHERE status = 'failed')::int AS telegram_echecs,
             (SELECT COUNT(*) FROM telegram_updates WHERE status IN ('pending','processing'))::int AS updates_en_cours,
             (SELECT COUNT(*) FROM telegram_updates WHERE status = 'failed')::int AS updates_echecs,

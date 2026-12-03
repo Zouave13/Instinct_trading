@@ -81,7 +81,7 @@ export class TelegramWorker {
   async sendOutbox(max = 20): Promise<number> {
     const { db, client } = this.deps;
     const { rows } = await db.query<{ id: string; chat_id: string; text: string; attempts: number }>(
-      `SELECT id, chat_id, text, attempts FROM telegram_outbox WHERE status = 'pending' AND next_attempt_at <= now() ORDER BY id LIMIT $1`,
+      `SELECT id, chat_id, text, attempts FROM telegram_outbox WHERE status = 'pending' AND next_attempt_at <= now() ORDER BY priority, id LIMIT $1`,
       [max]
     );
     let sent = 0;

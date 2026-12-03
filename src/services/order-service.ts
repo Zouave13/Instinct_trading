@@ -183,7 +183,7 @@ export class OrderService {
       await c.query(`INSERT INTO order_events (order_uuid, from_state, to_state, source, details) VALUES ($1, NULL, 'received', $2, '{}')`, [row.id, actor.channel]);
       await audit(c, { principalId: actor.principal.id, actor: actor.label, action: "order.received", requestId: actor.requestId, details: { order_uuid: row.id, client_order_id: row.client_order_id } });
       if (actor.channel === "api") {
-        await this.deps.notifier.telegram(c, `[${sys.mode.toUpperCase()}] Ordre REÇU de ${actor.label} : ${input.side.toUpperCase()} ${input.quantity} @ ${input.limit_price} (marché ${input.market_id}, client_order_id ${input.client_order_id})`, `tg:order:${row.id}:received`);
+        await this.deps.notifier.telegram(c, `[${sys.mode.toUpperCase()}] Ordre REÇU de ${actor.label} : ${input.side.toUpperCase()} ${input.quantity} @ ${input.limit_price} (marché ${input.market_id}, client_order_id ${input.client_order_id})`, `tg:order:${row.id}:received`, { priority: "ordre", coalescible: true });
       }
       return { created: true as const, row };
     });

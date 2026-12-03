@@ -142,4 +142,15 @@ Toutes passent par une **outbox** durable : un échec temporaire de Telegram est
 - callbacks Instinct en file morte ; composant dégradé ;
 - **rapport de midi** dans `REPORT_TIMEZONE`, une seule fois par jour, même après un redémarrage.
 
+**Ordre d'envoi (priorités).** Une rafale de notifications ne retarde jamais une alerte ni la réponse à une commande :
+
+| Priorité | Messages |
+| --- | --- |
+| 0 — alerte | santé (dégradé / rétabli), réconciliation, ordre `unknown`, litige d'oracle, callback en file morte, pause, reprise, changement de mode, nouvelle config de risque |
+| 1 — information | réponses aux commandes, rapport de midi, résolution de marché, alertes de prix, synthèse de rafale |
+| 2 — ordre | cycle de vie des ordres (reçu, ouvert, rejeté, annulé, expiré, exécuté) |
+
+**Rafale.** Au-delà de 20 notifications d'ordres en attente d'envoi pour le chat, les notifications « reçu, ouvert, rejeté, annulé, expiré » ne sont plus envoyées une par une : un seul message « Rafale d'ordres » par minute le signale (priorité 1, avec `/orders`, `/fills` et `/pause`). Les **exécutions** (partielles ou totales) et les alertes ne sont **jamais** regroupées. La source de vérité reste `/orders`, `/fills` et `GET /v1/events` (les événements Instinct ne sont pas affectés).
+Mesure (test de charge isolé, 300 ordres en rafale) : 227 messages au lieu de 802, l'alerte et les réponses en tête de file.
+
 Les textes issus de Polymarket (questions, libellés) sont tronqués et marqués comme non fiables. Le formatage Telegram n'est pas interprété : les messages sont envoyés sans `parse_mode`.

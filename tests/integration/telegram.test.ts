@@ -8,7 +8,8 @@ import { TelegramCommands } from "../../src/telegram/commands.js";
 import { splitMessage, TelegramWorker } from "../../src/workers/telegram-worker.js";
 import type { Harness } from "../helpers/harness.js";
 import { makeHarness } from "../helpers/harness.js";
-import { paperSetup } from "../helpers/scenario.js";
+import { auth, discover, orderBody, paperSetup } from "../helpers/scenario.js";
+import { makePrincipal } from "../helpers/harness.js";
 
 const BOT_TOKEN = "123456789:AAH" + "x".repeat(32);
 const SECRET = "s".repeat(20) + "_WEBHOOK_secret_0123456789";
@@ -66,8 +67,13 @@ describe("Telegram", () => {
   async function roundtrip(text: string, id: number, userId = 111, chatId = 111): Promise<string | undefined> {
     expect((await hook(update(id, text, userId, chatId))).statusCode).toBe(200);
     await worker.processUpdates();
-    await worker.sendOutbox();
-    return tg.sent.filter((m) => m.chatId === String(chatId)).at(-1)?.text;
+    await worker.sendOutbox(100);
+    // Réponse liée à CETTE update (les notifications d'ordres, moins prioritaires, partent après elle).
+    const { rows } = await h.db.query<{ text: string }>(
+      "SELECT text FROM telegram_outbox WHERE status = 'sent' AND chat_id = $1 AND (dedupe_key = $2 OR dedupe_key LIKE $2 || ':%') ORDER BY id",
+      [chatId, `reply:${id}`]
+    );
+    return rows.length > 0 ? rows.map((r) => r.text).join("\n") : undefined;
   }
 
   it("webhook falsifié (secret absent ou faux) -> 401, rien n'est mis en file", async () => {
@@ -234,6 +240,38 @@ describe("Telegram", () => {
     expect(await roundtrip(`/confirm ${code2}`, 123)).toMatch(/^Refusé \(marche_ferme\)/);
     const open = await h.db.query("SELECT COUNT(*)::int AS n FROM orders WHERE state = 'open'");
     expect(open.rows[0].n).toBe(0);
+  });
+
+  it("rafale d'ordres : alertes et réponses passent d'abord, notifications d'ordres regroupées au-delà du seuil", async () => {
+    // Régression (test de charge isolé) : 300 ordres -> ~600 notifications en FIFO, une alerte attendait derrière.
+    const n = h.services.notifier;
+    for (let i = 0; i < 30; i++) await n.telegram(h.db, `ordre ${i}`, `t:o:${i}`, { priority: "ordre", coalescible: true });
+    await n.telegram(h.db, "exécution", "t:fill", { priority: "ordre" }); // exécution : jamais regroupée
+    await n.telegram(h.db, "ALERTE test", "t:alert", { priority: "alerte" });
+    await hook(update(900, "/status"));
+    await worker.processUpdates();
+    const { rows } = await h.db.query("SELECT priority, COUNT(*)::int AS n FROM telegram_outbox WHERE status = 'pending' GROUP BY priority ORDER BY priority");
+    // 20 notifications + 1 exécution (2) ; 1 synthèse de rafale + 1 réponse (1) ; 1 alerte (0).
+    expect(rows).toEqual([
+      { priority: 0, n: 1 },
+      { priority: 1, n: 2 },
+      { priority: 2, n: 21 }
+    ]);
+    await worker.sendOutbox(3);
+    expect(tg.sent.map((m) => m.text.split("\n")[0])).toEqual(["ALERTE test", expect.stringMatching(/^Rafale d'ordres/), expect.stringMatching(/^Mode :/)]);
+  });
+
+  it("priorités appliquées par le moteur : notification d'ordre = 2, changement de mode = alerte", async () => {
+    const { token } = await makePrincipal(h, "instinct-prio", "agent", ["read", "trade", "cancel"]);
+    const ref = await discover(h, token);
+    const r = await h.app.inject({ method: "POST", url: "/v1/order", headers: auth(token), payload: orderBody(ref) });
+    expect(r.statusCode).toBe(201);
+    const { rows } = await h.db.query("SELECT DISTINCT priority FROM telegram_outbox WHERE dedupe_key LIKE 'tg:order:%'");
+    expect(rows).toEqual([{ priority: 2 }]);
+    const admin = await makePrincipal(h, "op", "operator", ["read", "admin"]);
+    await h.app.inject({ method: "POST", url: "/v1/admin/pause", headers: auth(admin.token), payload: { reason: "test" } });
+    const p = await h.db.query("SELECT priority FROM telegram_outbox WHERE text LIKE 'PAUSE activée%'");
+    expect(p.rows).toEqual([{ priority: 0 }]);
   });
 
   it("le token du bot et le secret du webhook n'apparaissent jamais dans les journaux", async () => {

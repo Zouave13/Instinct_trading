@@ -238,7 +238,7 @@ export class Reconciler {
   private async alert(q: Parameters<Notifier["emit"]>[0], o: OrderRow, kind: string, message: string): Promise<void> {
     const key = `alert:${o.id}:${kind}`;
     await this.deps.notifier.emit(q, "system.degraded", { component: "reconciliation", kind, message, order_uuid: o.id, client_order_id: o.client_order_id }, key);
-    await this.deps.notifier.telegram(q, `ALERTE réconciliation (${kind}) - ordre ${o.client_order_id} : ${message}`, `tg:${key}`);
+    await this.deps.notifier.telegram(q, `ALERTE réconciliation (${kind}) - ordre ${o.client_order_id} : ${message}`, `tg:${key}`, { priority: "alerte" });
   }
 
   /** Instantanés de solde et de positions (source : Polymarket), et valorisation du portefeuille. */
