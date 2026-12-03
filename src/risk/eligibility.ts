@@ -50,6 +50,8 @@ export type LiveGateResult = {
   buy_allowed: boolean;
   sell_allowed: boolean;
   declared_jurisdiction_status: JurisdictionStatus;
+  /** Juridiction du SERVEUR (pays/région de son IP selon le geoblock) : un ordre part de cette IP. */
+  server_jurisdiction_status: JurisdictionStatus;
   server_geoblock: { blocked: boolean | null; country: string | null; region: string | null; checked_at: string | null };
   blocking_reasons: string[];
   warnings: string[];
@@ -81,14 +83,25 @@ export function evaluateLiveGate(p: LivePrerequisites): LiveGateResult {
   if (p.closedOnlyMode === true) warnings.push("Compte en mode close-only côté Polymarket : seuls les SELL sont possibles");
   if (p.closedOnlyMode === null && p.tradingConfigured) warnings.push("Statut close-only du compte inconnu");
 
+  // Localisation du serveur : les ordres partent de son IP. Polymarket applique le close-only « frontend ET API »
+  // à l'IP d'origine (ex. un serveur en Allemagne) : aucun achat possible depuis ce serveur, quel que soit le pays
+  // de résidence. Le close-only « frontend seulement » ne restreint pas l'API (documentation geoblock).
+  const g = p.geoblock;
+  const serverCode = g?.country ? (g.region ? `${g.country}-${g.region}` : g.country) : null;
+  const server = jurisdictionStatus(serverCode);
+  if (server === "blocked") reasons.push(`Serveur situé dans une juridiction bloquée par Polymarket (${serverCode})`);
+  const serverBuyBlocked = server === "close_only";
+  if (serverBuyBlocked) warnings.push(`Serveur situé en ${serverCode} (close-only Polymarket, frontend et API) : achats (BUY) impossibles depuis ce serveur`);
+
   const canActivate = reasons.length === 0;
   const declaredBuyBlocked = declared === "close_only" || declared === "frontend_close_only";
   if (declaredBuyBlocked) warnings.push(`Pays déclaré en restriction « ${declared} » : achats (BUY) interdits, réduction de positions uniquement`);
   return {
     can_activate: canActivate,
-    buy_allowed: canActivate && !declaredBuyBlocked && p.closedOnlyMode === false,
+    buy_allowed: canActivate && !declaredBuyBlocked && !serverBuyBlocked && p.closedOnlyMode === false,
     sell_allowed: canActivate,
     declared_jurisdiction_status: declared,
+    server_jurisdiction_status: server,
     server_geoblock: {
       blocked: p.geoblock?.blocked ?? null,
       country: p.geoblock?.country ?? null,

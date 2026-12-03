@@ -58,6 +58,8 @@ jobs:
         run: npm run secrets:check
       - name: Vérification des scripts shell
         run: shellcheck -S warning deploy/scripts/*.sh
+      - name: Compatibilité amd64/arm64 (dépendances de production, images épinglées)
+        run: npm run platforms:check -- --images
 
   image:
     name: Build de l'image Docker (sans publication)

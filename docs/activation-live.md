@@ -20,6 +20,7 @@ Si un seul élément manque, `POST /v1/admin/mode {"mode":"live"}` répond `423 
 | Geoblock du serveur disponible et non bloqué | `https://polymarket.com/api/geoblock`, vu du serveur | oui |
 | Session key non expirée | `POLYMARKET_SESSION_KEY_EXPIRES_AT` | oui |
 | Pays déclaré en close-only, ou compte close-only, ou statut inconnu | — | non, mais **achats interdits** (`buy_allowed: false`) |
+| Serveur situé dans un pays close-only frontend et API (par exemple l'Allemagne : Hetzner FSN1/NBG1) | geoblock vu du serveur (`server_jurisdiction_status`) | non, mais **achats interdits** depuis ce serveur |
 | Signer = clé du propriétaire, ou expiration non renseignée ou proche | — | avertissement |
 
 ```bash

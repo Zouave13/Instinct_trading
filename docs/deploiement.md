@@ -12,6 +12,46 @@ Principes :
 - l'API n'écoute que sur `127.0.0.1:18080` ; seul Caddy, s'il est activé, publie 80/443 ;
 - PostgreSQL n'est exposé sur **aucun** port.
 
+## Système cible et dimensionnement
+
+**Système : Ubuntu 24.04 LTS** (`noble`), en **amd64 ou arm64**.
+- C'est le système sur lequel les scripts ont été exécutés et celui de la CI (`ubuntu-24.04`).
+- Le code ne dépend pas de la version de l'hôte : tout tourne dans des conteneurs (Debian 12 pour Node, Alpine pour PostgreSQL et Caddy). L'hôte n'a besoin que de Docker, git, age, openssl, curl, jq et rsync, tous disponibles pour Ubuntu 24.04 arm64.
+- Docker publie Docker Engine 29.10.1 et le plugin Compose 5.8.1 pour `noble` arm64 (dépôt officiel consulté le 2026-12-03). Ubuntu 26.04 et 22.04 y sont aussi présents, mais la procédure n'a pas été exécutée sur ces versions.
+
+**Compatibilité arm64** (par exemple Hetzner CAX11, Ampere) :
+
+| Élément | Vérification |
+| --- | --- |
+| Images épinglées (node 24.23.0 bookworm-slim, postgres 16.16-alpine, caddy 2.11.9-alpine) | index multi-architecture avec `linux/arm64/v8`, contrôlé en CI (`npm run platforms:check -- --images`) |
+| Dépendances de production (109 paquets) | aucune native, aucune liée à une plateforme, aucun script d'installation (contrôlé en CI) |
+| Dépendances de build et de test natives (esbuild, rolldown, lightningcss) | variantes linux-arm64 présentes dans le lockfile ; installées automatiquement par `npm ci` sur arm64 |
+| Exécution | binaires arm64 extraits des images, lancés en émulation (QEMU, mode utilisateur) : Node v24.23.0 `arm64`, PostgreSQL 16.16, Caddy 2.11.9 (valide le `Caddyfile`). Compilation, typecheck, migrations, API (`ping` exact, `connection-test`, 401), worker et outil `session-key` : OK. Tests : 71/73 ; les 2 restants relancent un sous-processus, impossible en émulation sans enregistrement noyau. |
+| Non fait | build de l'image **sur** un hôte arm64 réel, et exécution de la pile Compose arm64 (l'émulation complète nécessitait un conteneur privilégié, refusé ici). Le premier `deploy.sh` sur le CAX11 sera ce test : il construit l'image sur place. |
+
+**Ressources mesurées** (pile complète en conteneurs, amd64) :
+
+| Mesure | Valeur |
+| --- | --- |
+| Mémoire au repos : api / worker / postgres / caddy | 78 / 79 / 64 / 15 Mio (≈ 236 Mio) |
+| Mémoire après 5 000 requêtes authentifiées via Caddy | 157 / 80 / 88 / 19 Mio (≈ 345 Mio) |
+| Pic pendant un déploiement (`npm ci` 563 Mo, puis `tsc` 650 Mo, en étapes successives) | ≈ 0,7 Go en plus de la pile |
+| Images arm64 (compressées) : node / postgres / caddy | 81 / 114 / 24 Mo ; ≈ 0,9 Go décompressées avec l'image DTrader |
+| Cache de build et images précédentes | 1 à 2 Go ; à purger régulièrement (§14) |
+| Journaux Docker | 200 Mo maximum (4 conteneurs × 5 × 10 Mo) |
+| Base de données | quelques Mo au départ ; `price_samples` purgée automatiquement ; instantanés de positions ≈ 0,5 Go/an au pire (20 positions) |
+
+Un **CAX11 (2 vCPU, 4 Go, 40 Go)** suffit donc largement : moins de 0,5 Go pour la pile en service ; environ 1,5 Go au pic d'un déploiement, système et BuildKit compris (estimation) ; moins de 10 Go de disque avec l'OS. Le temps CPU n'a pas été mesuré sur Ampere ; la compilation prend 7,5 s sur l'environnement de développement x86. Un swap de 2 Go reste une assurance peu coûteuse (facultatif) :
+
+```bash
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile && echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+```
+
+**Emplacement** : les ordres partent de l'IP du serveur.
+- Polymarket classe l'**Allemagne** (FSN1, NBG1) en **close-only frontend et API** : depuis un serveur allemand, **aucun achat** n'est possible, quel que soit votre pays de résidence. DTrader l'applique (`server_jurisdiction_status` dans `GET /v1/admin/live-gate`).
+- La Finlande (HEL1) n'est pas dans les listes du 2026-12-03.
+- Vérifier dans la console Hetzner les emplacements où le CAX11 est proposé. Ne jamais choisir un emplacement pour contourner une restriction qui s'applique à **vous** (pays de résidence).
+
 ## 0. Inventaire du serveur (lecture seule, avant toute modification)
 
 Depuis un poste qui possède une copie du dépôt :
@@ -36,10 +76,11 @@ Le script ne modifie rien. Il affiche :
 | Point | Pourquoi |
 | --- | --- |
 | Localisation | Hetzner n'a, à notre connaissance, aucun datacenter en **Norvège** (Allemagne : FSN1/NBG1 ; Finlande : HEL1 ; États-Unis : ASH/HIL ; Singapour : SIN). Une annonce « Norvège » doit être confirmée. Le serveur **ne doit pas** être déplacé pour contourner une restriction. |
-| Geoblock | `blocked: true` ⇒ le live est impossible. **`DE` est en close-only** selon la documentation Polymarket du 2026-12-03 : achats impossibles. Un résultat favorable **ne prouve pas** l'éligibilité de l'utilisateur. |
+| Geoblock | `blocked: true` ⇒ le live est impossible. Serveur en **`DE`** (close-only frontend et API selon la documentation Polymarket du 2026-12-03) ⇒ achats impossibles depuis ce serveur. Un résultat favorable **ne prouve pas** l'éligibilité de l'utilisateur. |
 | Ports 80/443 | libres ⇒ profil `caddy` ; occupés ⇒ passer par le reverse proxy existant (§6.b) |
-| Architecture | amd64 ou arm64 : les images épinglées sont multi-architecture ; l'image applicative est construite sur place |
-| Ressources | conseillé : 1 Go de RAM libre et 5 Go de disque pour DTrader |
+| Système | Ubuntu 24.04 LTS (le préflight signale tout autre système) |
+| Architecture | `x86_64` ou `aarch64` : images multi-architecture ; l'image applicative est construite sur place |
+| Ressources | minimum 2 Go de RAM et 10 Go libres ; CAX11 (4 Go, 40 Go) : largement suffisant (voir ci-dessus) |
 
 ## 1. Prérequis (seulement s'ils sont absents)
 
@@ -334,6 +375,7 @@ Retour arrière : `dtr cat .deploy-history`, puis `dtr scripts/deploy.sh <commit
 | Santé interne | `curl -s http://127.0.0.1:18080/health/ready` (base de données) |
 | Composants (worker, réconciliation, Telegram…) | `GET /v1/status` → `components[]` (heartbeats) |
 | Supervision externe | deux sondes HTTP, par exemple Uptime Kuma hors de ce serveur : `https://dtrader.<domaine>/health/live` (API) et `https://dtrader.<domaine>/health/worker` (503 si le worker ne publie plus son heartbeat depuis 120 s : il ne peut alors plus alerter lui-même) |
+| Espace disque | `df -h /` et `docker system df`. Purge sans risque pour les données : `docker builder prune -f --filter until=168h`, puis supprimer les anciennes images `dtrader:<commit>` sauf l'actuelle et la précédente (`docker image ls dtrader`) |
 | Alertes | Telegram (`TELEGRAM_ALERT_CHAT_ID`) : ordres incertains, règlement échoué, file morte des callbacks. Tout composant `degraded`/`error` pendant plus de 60 s (webhook Telegram, réconciliation, tâche périodique en échec…) déclenche une alerte et un événement `system.degraded`, puis un message de rétablissement |
 
 Les journaux ne contiennent ni token, ni secret de webhook, ni clé : en-têtes masqués, chaînes connues caviardées. Ce point a été vérifié dans les journaux des quatre conteneurs lors des tests locaux.

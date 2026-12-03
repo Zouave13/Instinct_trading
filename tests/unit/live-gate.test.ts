@@ -50,6 +50,22 @@ describe("barrières du mode live", () => {
     expect(evaluateLiveGate({ ...base, closedOnlyMode: null }).buy_allowed).toBe(false);
   });
 
+  it("serveur dans un pays close-only (ex. Allemagne) : aucun achat quel que soit le pays de résidence", () => {
+    const de = evaluateLiveGate({ ...base, geoblock: { ...base.geoblock!, blocked: false, country: "DE", region: "SN" } });
+    expect(de.server_jurisdiction_status).toBe("close_only");
+    expect(de.can_activate).toBe(true);
+    expect(de.buy_allowed).toBe(false);
+    expect(de.sell_allowed).toBe(true);
+    expect(de.warnings.join()).toMatch(/DE-SN.*achats \(BUY\) impossibles/);
+    const fi = evaluateLiveGate({ ...base, geoblock: { ...base.geoblock!, blocked: false, country: "FI", region: "18" } });
+    expect(fi.server_jurisdiction_status).toBe("not_listed");
+    expect(fi.buy_allowed).toBe(true);
+    // Close-only « frontend seulement » : l'API n'est pas restreinte depuis cette IP.
+    expect(evaluateLiveGate({ ...base, geoblock: { ...base.geoblock!, blocked: false, country: "NL", region: null } }).buy_allowed).toBe(true);
+    // Juridiction bloquée même si l'indicateur « blocked » manquait.
+    expect(evaluateLiveGate({ ...base, geoblock: { ...base.geoblock!, blocked: false, country: "IR", region: null } }).can_activate).toBe(false);
+  });
+
   it("expiration de la session key : bloquante si dépassée, avertissement si proche ou inconnue", () => {
     expect(evaluateLiveGate({ ...base, sessionKeyExpiresAt: "2026-12-01T00:00:00Z" }).blocking_reasons.join()).toMatch(/expirée/);
     const soon = evaluateLiveGate({ ...base, sessionKeyExpiresAt: "2026-12-10T00:00:00Z" });

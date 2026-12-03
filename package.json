@@ -17,6 +17,7 @@
     "test:integration": "vitest run tests/integration",
     "openapi:check": "tsx scripts/check-openapi.ts",
     "secrets:check": "tsx scripts/check-secrets.ts",
+    "platforms:check": "tsx scripts/check-platforms.ts",
     "migrate": "node dist/cli/migrate.js",
     "dev:api": "tsx src/main-api.ts",
     "dev:worker": "tsx src/main-worker.ts",

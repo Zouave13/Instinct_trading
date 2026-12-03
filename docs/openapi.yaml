@@ -1331,6 +1331,10 @@ components:
         buy_allowed: { type: boolean }
         sell_allowed: { type: boolean }
         declared_jurisdiction_status: { type: [string, "null"] }
+        server_jurisdiction_status:
+          type: string
+          enum: [blocked, close_only, frontend_close_only, not_listed, unknown]
+          description: Juridiction de l'IP du serveur (geoblock). close_only => aucun achat depuis ce serveur.
         server_geoblock: { type: object, additionalProperties: true }
         blocking_reasons: { type: array, items: { type: string } }
         warnings: { type: array, items: { type: string } }

@@ -18,7 +18,7 @@ Sources : documentation Polymarket consultée le 2026-12-03 (`trading/session-ke
   - **close-only côté site** : IE, JP, MT, NL, KR. DTrader y applique la même règle (aucun achat), pour ne pas servir de contournement.
 - Le geoblock vu **du serveur** est vérifié aussi. Un résultat favorable **ne prouve pas** l'éligibilité de l'utilisateur.
 - **Aucun contournement** : pas de VPN ni de proxy, et pas de déplacement du serveur pour changer le résultat.
-- Un serveur Hetzner en Allemagne apparaîtrait en close-only : le préflight indique la localisation réelle.
+- Les ordres partent de l'IP du **serveur**. Un serveur Hetzner en Allemagne (FSN1, NBG1) est en close-only frontend et API : DTrader y interdit tout achat (`server_jurisdiction_status`), quel que soit le pays de résidence. Le préflight indique la localisation réelle.
 
 ## 2. Type de wallet
 

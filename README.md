@@ -29,6 +29,7 @@ DTrader ne décide rien : il exécute, dans des limites fixées par l'administra
 | Supervision : alertes de santé (Telegram + `system.degraded`), sonde `/health/worker` | oui | oui (intégration + conteneurs locaux) | non |
 | Session key : génération sur le serveur sans affichage, surveillance de l'expiration | oui | oui (conteneurs locaux) ; **aucune session key autorisée** | non |
 | Docker, Compose, Caddy, sauvegardes chiffrées, CI | oui | oui (pile complète en conteneurs locaux, utilisateur de service non-root, sauvegarde + restauration) | non |
+| Compatibilité linux/arm64 (Hetzner CAX) : images, dépendances, exécution | oui | images et dépendances contrôlées en CI ; exécution arm64 **en émulation** (71/73 tests, API, worker) ; pas encore sur un hôte arm64 réel | non |
 | Flux WebSocket Polymarket | non (REST périodique) | — | — |
 
 **Bloqué** (informations ou accès manquants) : voir [Points bloquants](#points-bloquants).

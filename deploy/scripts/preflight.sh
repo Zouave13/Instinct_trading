@@ -11,6 +11,14 @@ echo "CPU : $(nproc) | Mémoire : $(free -h 2>/dev/null | awk '/^Mem:/{print $2"
 df -h / /var/lib/docker 2>/dev/null | sed 1d | awk '{print "Disque " $6 " : " $4 " libres sur " $2}'
 echo "Horloge : $(timedatectl show -p NTPSynchronized --value 2>/dev/null | sed 's/yes/synchronisée (NTP)/;s/no/NON synchronisée/')"
 echo "Fuseau système : $(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null)"
+# Cible validée : Ubuntu 24.04 LTS, amd64 (x86_64) ou arm64 (aarch64, ex. Hetzner CAX11).
+if [ "${ID:-}" != "ubuntu" ] || [ "${VERSION_ID:-}" != "24.04" ]; then echo "ATTENTION : système cible de la procédure = Ubuntu 24.04 LTS (détecté : ${PRETTY_NAME:-inconnu})"; fi
+case "$(uname -m)" in x86_64|aarch64) echo "Architecture prise en charge (images amd64/arm64)";; *) echo "ATTENTION : architecture $(uname -m) non prise en charge";; esac
+mem_mb=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+[ "${mem_mb:-0}" -ge 1800 ] || echo "ATTENTION : mémoire ${mem_mb} Mo (2 Go minimum conseillés, 4 Go recommandés)"
+disk_gb=$(df -BG --output=avail / 2>/dev/null | tail -1 | tr -dc '0-9')
+[ "${disk_gb:-0}" -ge 10 ] || echo "ATTENTION : ${disk_gb:-?} Go libres sur / (10 Go minimum conseillés)"
+swapon --show 2>/dev/null | grep -q . && echo "Swap : présent" || echo "Swap : absent (facultatif : voir docs/deploiement.md)"
 
 section "Localisation réelle (fournisseur)"
 # Métadonnées Hetzner Cloud (absentes sur un serveur dédié) : zone de disponibilité et région.
@@ -19,7 +27,7 @@ rg=$(curl -fsS --max-time 2 http://169.254.169.254/hetzner/v1/metadata/region 2>
 if [ -n "$az" ]; then
   echo "Hetzner Cloud : zone=$az région=$rg"
   case "$az" in
-    fsn1*|nbg1*) echo "=> Allemagne (DE)";;
+    fsn1*|nbg1*) echo "=> Allemagne (DE) : close-only Polymarket (frontend et API) => aucun achat possible depuis ce serveur";;
     hel1*) echo "=> Finlande (FI)";;
     ash*) echo "=> États-Unis, Virginie (US)";;
     hil*) echo "=> États-Unis, Oregon (US)";;
