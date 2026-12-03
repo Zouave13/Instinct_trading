@@ -408,6 +408,14 @@ dtr git fetch origin && dtr git log --oneline -5 origin/claude/amazing-brahmagup
 dtr scripts/deploy.sh <nouveau-commit>
 ```
 
+**Depuis une version antérieure à 6a6e60e** (dont cfbb359) : l'ancien `deploy.sh` changeait de version pendant sa propre exécution. Récupérer d'abord le commit pour que la nouvelle version du script s'exécute dès le départ :
+
+```bash
+dtr git fetch -q origin && dtr git -c advice.detachedHead=false checkout -q --detach <SHA> && dtr scripts/deploy.sh <SHA>
+```
+
+La sauvegarde prise avant la migration va dans `/var/backups/dtrader` si `backup-setup.sh` a été exécuté (copiée ensuite vers le Mac), sinon dans `deploy/backups`. Sans destinataire de chiffrement configuré, elle échoue et le déploiement s'arrête avant toute migration : lancer `sudo …/deploy/scripts/backup-setup.sh` (ou, en connaissance de cause, `--skip-backup`).
+
 Retour arrière : `dtr cat .deploy-history`, puis `dtr scripts/deploy.sh <commit-précédent>`.
 - Si la version annulée avait appliqué une **migration**, le code précédent peut ne pas fonctionner sur le nouveau schéma : restaurer la sauvegarde prise automatiquement avant la migration (`docs/runbooks.md`, « Restauration »).
 - Les migrations sont versionnées et vérifiées par checksum. Une migration déjà appliquée et modifiée bloque le démarrage.

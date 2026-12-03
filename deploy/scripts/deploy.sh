@@ -69,7 +69,10 @@ main() {
   docker compose up -d --wait postgres
   if docker compose exec -T postgres psql -U dtrader -d dtrader -Atc "SELECT to_regclass('public.schema_migrations') IS NOT NULL" 2>/dev/null | grep -q t; then
     step="sauvegarde"
-    if [ "$skip_backup" != "--skip-backup" ]; then scripts/backup.sh; fi
+    # Dossier des sauvegardes copiées hors serveur s'il est configuré (backup-setup.sh), sinon deploy/backups.
+    if [ "$skip_backup" != "--skip-backup" ]; then
+      if [ -d /var/backups/dtrader ] && [ -w /var/backups/dtrader ]; then BACKUP_DIR=/var/backups/dtrader scripts/backup.sh; else scripts/backup.sh; fi
+    fi
   fi
   step="migration (les conteneurs en service n'ont pas encore changé)"
   docker compose --profile tools run --rm migrate

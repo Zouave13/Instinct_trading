@@ -1,31 +1,59 @@
 # Suivi de reprise (mission autonome du 2026-12-03, nuit)
 
-Ce fichier permet de reprendre sans refaire ce qui est fait. Mis à jour à chaque lot.
+Ce fichier permet de reprendre sans refaire ce qui est fait. Le rapport final de la session donne le commit candidat exact (dernier commit de la branche).
 
 ## Contraintes de la mission
 
-Aucun ordre réel, aucune annulation réelle, aucun transfert ni approbation, aucune activation du live, aucune modification de limites ou de whitelist, aucune clé propriétaire, aucun service payant, aucun déploiement en production, aucune modification SSH/DNS/pare-feu.
+Aucun ordre réel, aucune annulation réelle, aucun transfert ni approbation, aucune activation du live, aucune modification de limites ou de whitelist, aucune clé propriétaire, aucun service payant, aucun déploiement en production, aucune modification SSH/DNS/pare-feu, aucun token Instinct créé, bot Telegram de production inchangé.
 
 ## État de départ
 
 - Commit déployé en production : `cfbb359578a956019db536a792d3c7115ca47b70` (read_only).
 - Telegram réel opérationnel.
-- Compte Polymarket : Proxy Wallet de l'ancien type détecté par `inspect-wallet.sh`. Aucun signer configuré.
-- Dépôt : une seule branche, `claude/amazing-brahmagupta-l43vgh`, qui est aussi la branche par défaut. Une pull request est donc impossible sans créer une autre branche, ce que la mission n'autorise pas.
+- Compte Polymarket `0x5325…a9` : **Proxy Wallet** (implémentation `0x44e999d5…aeb4f`, code 45 octets), pUSD 69,68088, positions 16,2243. Aucun signer configuré.
+- Dépôt : une seule branche, `claude/amazing-brahmagupta-l43vgh`, qui est aussi la branche par défaut. **Une pull request est impossible** sans créer une autre branche, ce que la mission n'autorise pas.
 
 ## Lots terminés
 
 | Lot | Commit | Résultat |
 | --- | --- | --- |
-| P0/P1 moteur : machine à états, course POST/réconciliation, verrou worker, reprise périodique, annulation par l'auteur, double comptage `unknown`, cache geoblock | 5dd6094 | 95/95 tests ; 6 nouveaux tests de robustesse |
+| Moteur P0/P1 : machine à états stricte (UPDATE conditionnel), course POST/réconciliation, verrou exclusif du worker (arrêt si perdu), reprise périodique des `submitting`, annulation réservée à l'auteur, `unknown` non compté deux fois, échec geoblock mis en cache 60 s | 5dd6094 | 6 tests de robustesse |
+| Wallet : constantes officielles du SDK, dérivation Proxy/Safe, relation signer ↔ wallet (`session-key.js relation`), chemin Proxy propriétaire signé hors ligne ; `inspect-wallet.sh` : chainId vérifié par RPC, certitude confirmé/probable/inconnu, « indisponible » ≠ 0 | e17e8b7 | tests unitaires (SDK réel, RPC simulé) |
+| Solde live : ordres ouverts hors DTrader déduits du disponible ; disponible inconnu si la lecture échoue | 33ca1f3 | tests d'intégration |
+| Déploiement : HEAD / image construite / image en service distingués, critères stricts (ready, 401 JSON, worker sain), `.deploy-state` et `.deploy-history` ; `deploy.sh` se ré-exécute dans sa nouvelle version | c844aec, 6a6e60e | dépôt et serveur simulés |
+| Sauvegardes hors serveur sans clé à générer (destinataire = clé SSH ed25519 de l'admin), timer, copie vers le Mac, restauration forcée en read_only + pause | 820d704 | sauvegarde, déchiffrement par la clé SSH et restauration vérifiés en local |
+| Diagnostic compact sans secret (`diag.sh`, `admin.js diag`) | d8c61c5 | pile locale |
+| Telegram : conditions changées avant `/confirm` ; Instinct : réponses non JSON 502/504 = issue ambiguë ; CI Compose avec chemins signer et callbacks déclarés | 8b0afdf | tests + CI |
+| Dépendances : `ws` forcé en 8.23.1 (GHSA-37g9-w4hg-h9qr, transitive via viem, non utilisée) | b5e1a24 | `npm audit --omit=dev` : 0 ; CI verte |
+| Telegram : priorités d'envoi (alerte > info > ordre), regroupement des rafales de notifications d'ordres ; test de charge isolé | b03bcff | 106 tests ; charge : invariants respectés (docs/recette.md) |
+| Sauvegarde pré-migration du déploiement dans le dossier copié hors serveur ; ce suivi | (commit suivant) | répétition de la mise à jour sur serveur simulé (voir ci-dessous) |
 
-## En cours / à faire
+## Mise à jour au réveil (NON exécutée en production)
 
-1. Wallet : `inspect-wallet.sh` renforcé, chemin Proxy (clé propriétaire) testé hors ligne, comparaison des options.
-2. Déploiement : diagnostic avant/après, critères stricts, sauvegardes hors serveur, `diag`.
-3. Documentation Instinct (502/504 ambigus), recette du réveil, `npm audit`, test de charge isolé.
-4. Rapport final.
+Le `deploy.sh` en production (cfbb359) est l'ancienne version : on récupère d'abord le commit, pour que la **nouvelle** version du script s'exécute dès le départ. La sauvegarde est configurée avant la migration 0003 (ajout d'une colonne avec valeur par défaut, compatible avec l'ancien code en cas de retour arrière).
+
+Commande (le SHA exact est dans le rapport final) :
+
+```bash
+dtr git fetch -q origin && dtr git -c advice.detachedHead=false checkout -q --detach <SHA> && sudo /opt/dtrader/Instinct_trading/deploy/scripts/backup-setup.sh && dtr scripts/deploy.sh <SHA>
+```
+
+Succès = le rapport final de `deploy.sh` affiche « DÉPLOIEMENT RÉUSSI », image en service = `dtrader:<SHA court>` pour api et worker. Ensuite : `dtr scripts/diag.sh`.
+Retour arrière : `dtr scripts/deploy.sh cfbb359578a956019db536a792d3c7115ca47b70` (la migration 0003 n'empêche pas l'ancien code de démarrer).
+
+## Non vérifié (honnêtement)
+
+- Aucune signature acceptée par Polymarket en conditions réelles (aucun ordre réel, conformément à la mission).
+- Le classement OWNER/POLY_PROXY du compte réel par l'API Polymarket (dépend de la clé propriétaire, non fournie).
+- Les performances sur le CAX11 (2 vCPU arm64) : le test de charge a tourné sur une machine x64 de développement.
+- La copie des sauvegardes vers le Mac (dépend du Mac et de la clé SSH de l'utilisateur).
 
 ## Décisions en attente (utilisateur)
 
-Voir la section du même nom dans le rapport final, une fois le lot wallet terminé.
+1. Signer : option A (clé propriétaire du Proxy Wallet sur le serveur), B (nouveau compte Deposit Wallet + session key révocable) ou C (lecture seule). Voir docs/compte-polymarket.md §3.
+2. Limites financières : par ordre, totale, par marché et par événement, réserve de cash, nombre d'ordres ouverts et cadence.
+3. Marchés et stratégies autorisés (whitelist, `allowed_strategies`).
+4. Stop-loss : seuil et méthode (aucun n'est préconfiguré).
+5. Fuseau du rapport de midi (`REPORT_TIMEZONE`).
+6. Pare-feu Hetzner (Cloud Firewall) : actif ou non (constat seulement, aucune modification faite).
+7. Plus tard, Instinct : création du token, URL de callback éventuelle.
