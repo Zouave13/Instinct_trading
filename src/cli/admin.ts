@@ -39,6 +39,32 @@ try {
     case "live-gate":
       out = await s.liveGate.evaluate(true);
       break;
+    case "diag": {
+      // Diagnostic compact, sans secret : mode, santé des composants, files, ordres incertains.
+      const q = async (sql: string) => (await rt.db.query(sql)).rows;
+      const st = await s.status();
+      out = {
+        mode: st.mode,
+        paused: st.paused,
+        live_submission: st.live_submission,
+        components: (await q(`SELECT component || ' : ' || status || ' (mis à jour il y a ' || round(EXTRACT(EPOCH FROM now() - updated_at))::int || ' s)' AS l
+                                 FROM component_health ORDER BY component`)).map((r) => (r as { l: string }).l),
+        queues: (await q(`SELECT
+            (SELECT COUNT(*) FROM telegram_outbox WHERE status = 'pending')::int AS telegram_en_attente,
+            (SELECT COUNT(*) FROM telegram_outbox WHERE status = 'failed')::int AS telegram_echecs,
+            (SELECT COUNT(*) FROM telegram_updates WHERE status IN ('pending','processing'))::int AS updates_en_cours,
+            (SELECT COUNT(*) FROM telegram_updates WHERE status = 'failed')::int AS updates_echecs,
+            (SELECT COUNT(*) FROM event_outbox WHERE status = 'pending')::int AS evenements_en_attente,
+            (SELECT COUNT(*) FROM event_outbox WHERE status = 'dead')::int AS evenements_file_morte`))[0],
+        orders: (await q(`SELECT
+            (SELECT COUNT(*) FROM orders WHERE state IN ('validated','submitting','unknown','open','partially_filled'))::int AS actifs,
+            (SELECT COUNT(*) FROM orders WHERE state = 'unknown')::int AS incertains,
+            (SELECT to_char(MIN(unknown_since), 'YYYY-MM-DD"T"HH24:MI:SS"Z"') FROM orders WHERE state = 'unknown') AS plus_ancien_incertain,
+            (SELECT COUNT(*) FROM orders WHERE reconcile_state = 'divergent')::int AS divergents`))[0],
+        database: (await q(`SELECT pg_size_pretty(pg_database_size(current_database())) AS taille`))[0]
+      };
+      break;
+    }
     case "risk-get":
       out = await s.admin.getRiskConfig();
       break;
