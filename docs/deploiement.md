@@ -258,43 +258,64 @@ sudo ufw allow OpenSSH && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sud
 
 Le pare-feu Hetzner Cloud (console) peut en plus limiter SSH aux IP de l'administrateur.
 
-## 8. Sauvegardes chiffrées (avant le premier déploiement)
+## 8. Sauvegardes chiffrées et copie hors serveur
 
-La clé **privée** age est générée et conservée **hors du serveur**, dans le gestionnaire de mots de passe ou sur un support hors ligne. Seule la clé **publique** va sur le serveur.
+**Principe** : aucune clé à générer, aucun service payant.
+- Les sauvegardes sont chiffrées avec age pour la **clé SSH ed25519 publique** de l'administrateur, déjà présente sur le serveur (`~/.ssh/authorized_keys`).
+- Seule la clé privée correspondante peut les déchiffrer. Elle est sur votre Mac (`~/.ssh/dtrader_ed25519`) et **ne va jamais sur le serveur**.
+- Conservez-en une copie dans votre gestionnaire de mots de passe : si le Mac est perdu, cette clé sert à la fois à l'accès SSH et au déchiffrement.
 
-Sur le poste de l'administrateur :
-
-```bash
-age-keygen -o dtrader-backup-identity.txt
-```
-
-La ligne `# public key: age1…` donne la clé publique. Sur le serveur :
+**Sur le serveur**, une seule fois :
 
 ```bash
-sudo install -d -m 755 /etc/dtrader && echo 'age1<clé publique>' | sudo tee /etc/dtrader/backup-recipients.txt
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/backup-setup.sh
 ```
 
-Une copie hors serveur est conseillée : Hetzner Storage Box via `BACKUP_REMOTE` (rsync/ssh).
+Le script :
+- écrit les destinataires de chiffrement ;
+- crée `/var/backups/dtrader` (fichiers **chiffrés**, lisibles par votre groupe pour la copie, sans sudo) ;
+- installe le timer quotidien (03:17 UTC) ;
+- lance une première sauvegarde.
+
+Chaque sauvegarde contient :
+- la base (`.dump.age`) ;
+- la configuration **non secrète** (`.env.age`) ;
+- les sommes de contrôle, sur les noms de fichiers.
+
+Rétention : 14 jours ; une archive de moins de 1 Kio est refusée.
+
+**Copie hors serveur, depuis votre Mac** (à relancer quand vous le souhaitez, par exemple chaque semaine) :
 
 ```bash
-sudo cp /opt/dtrader/Instinct_trading/deploy/systemd/dtrader-backup.* /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now dtrader-backup.timer
+mkdir -p ~/DTrader-backups && rsync -a dtrader:/var/backups/dtrader/ ~/DTrader-backups/ && cd ~/DTrader-backups && shasum -a 256 -c "$(ls -t *.sha256 | head -1)"
 ```
 
-- Sauvegarde quotidienne à 03:17 UTC dans `deploy/backups/`, avec somme SHA-256 et rétention de 14 jours.
-- Une archive de moins de 1 Kio est refusée.
-- Tester la restauration régulièrement (non destructif, base temporaire). L'identité age n'est copiée sur le serveur que le temps du test, puis effacée :
+Une sauvegarde restée **uniquement** sur le serveur ne protège pas contre la perte du serveur : c'est cette copie qui le fait.
+
+**Ce qui n'est PAS sauvegardé** :
+- les secrets ;
+- les certificats Caddy, qui sont réémis automatiquement.
+
+Après une perte totale du serveur :
+- le mot de passe de la base, le secret du webhook et le secret HMAC sont régénérés (`init-secrets.sh`, puis `telegram-setup.sh` pour le webhook) ;
+- le token du bot et la clé du signer sont ressaisis avec `set-secret.sh` ;
+- le token Instinct est réémis (`principal.js rotate`).
+
+**Restauration** : déchiffrement sur le Mac, la clé privée ne va pas sur le serveur. Il faut age sur le Mac (`brew install age`, ou le binaire officiel du projet age).
 
 ```bash
-sudo install -o dtrader -g dtrader -m 600 ~/dtrader-backup-identity.txt /opt/dtrader/restore-identity.txt
+age -d -i ~/.ssh/dtrader_ed25519 -o restore.dump ~/DTrader-backups/<fichier>.dump.age && scp restore.dump dtrader:/tmp/
 ```
 
-```bash
-dtr scripts/restore.sh backups/<fichier>.dump.age /opt/dtrader/restore-identity.txt
-```
+Puis, sur le serveur, vérifiez d'abord sans rien modifier : restauration dans une base temporaire, comptages, suppression.
 
 ```bash
-sudo shred -u /opt/dtrader/restore-identity.txt ~/dtrader-backup-identity.txt
+sudo install -o dtrader -g dtrader -m 640 /tmp/restore.dump /opt/dtrader/restore.dump && dtr scripts/restore.sh /opt/dtrader/restore.dump --plain
 ```
+
+Le remplacement de la base (`--replace`, confirmation `REMPLACER`) impose ensuite le mode `read_only` et la **pause**. Une sauvegarde ancienne ignore les ordres et exécutions postérieurs : il faut réconcilier avec Polymarket **avant** toute reprise (runbooks §12). Il n'y a jamais de retour automatique au live.
+
+Procédure testée de bout en bout sur une pile isolée : sauvegarde, copie par l'administrateur sans sudo, vérification des sommes, déchiffrement avec une clé SSH ed25519, restauration de vérification, remplacement avec `read_only` et pause imposés, migration et test de fumée.
 
 ## 9. Premier déploiement
 
