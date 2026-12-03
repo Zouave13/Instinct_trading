@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readFileSync } from "node:fs";
 import {
   AssetType,
   createPublicClient,
@@ -13,6 +12,7 @@ import {
 import { fetchBalanceAllowance } from "@polymarket/client/actions";
 import { privateKey } from "@polymarket/client/viem";
 import { hashTypedData } from "viem";
+import { readSecretFile } from "../config/config.js";
 import type { Logger } from "../observability/logger.js";
 import { registerSecret } from "../security/redact.js";
 import { normalizeMarket, normSide, rec, str, bool, num } from "./normalize.js";
@@ -385,7 +385,8 @@ export class SdkTrading implements TradingPort {
     /** Injection réservée aux tests hors ligne (aucun appel réseau). En production : fetch avec délai, sans redirection. */
     fetchImpl?: typeof fetch;
   }): Promise<SdkTrading> {
-    const raw = readFileSync(opts.keyFile, "utf8").trim();
+    // Lecture avec contrôle des permissions (refus si le fichier est lisible par tous).
+    const raw = readSecretFile(opts.keyFile, "POLYMARKET_SIGNER_KEY_FILE");
     registerSecret(raw);
     const inner = privateKey(raw);
     const capture = new AsyncLocalStorage<{ payloads: CapturedPayload[] }>();

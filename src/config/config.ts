@@ -125,6 +125,8 @@ export function readSecretFile(filePath: string, label: string): string {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const source = { ...env };
+  // Une variable vide (« NOM= » dans un fichier .env) est traitée comme absente.
+  for (const k of Object.keys(source)) if (source[k] === "") delete source[k];
   if (!source.DATABASE_URL && source.DATABASE_URL_FILE) {
     source.DATABASE_URL = readSecretFile(source.DATABASE_URL_FILE, "DATABASE_URL_FILE");
   }

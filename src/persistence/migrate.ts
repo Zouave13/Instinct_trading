@@ -46,3 +46,24 @@ export async function runMigrations(db: Db, dir: string): Promise<MigrationResul
   });
   return { applied, alreadyApplied };
 }
+
+/**
+ * Vérifie, sans rien modifier, que toutes les migrations du répertoire sont appliquées avec le bon checksum.
+ * Utilisé au démarrage de l'API et du worker : ils refusent de démarrer sur un schéma non à jour.
+ */
+export async function pendingMigrations(db: Db, dir: string): Promise<string[]> {
+  const files = (await readdir(dir)).filter((f) => /^\d{4}_[a-z0-9_]+\.sql$/.test(f)).sort();
+  const exists = await db.query<{ ok: boolean }>("SELECT to_regclass('public.schema_migrations') IS NOT NULL AS ok");
+  if (!exists.rows[0]?.ok) return files.map((f) => f.replace(/\.sql$/, ""));
+  const { rows } = await db.query<{ version: string; checksum: string }>("SELECT version, checksum FROM schema_migrations");
+  const known = new Map(rows.map((r) => [r.version, r.checksum]));
+  const problems: string[] = [];
+  for (const file of files) {
+    const version = file.replace(/\.sql$/, "");
+    const checksum = createHash("sha256").update(await readFile(path.join(dir, file), "utf8")).digest("hex");
+    const existing = known.get(version);
+    if (existing === undefined) problems.push(version);
+    else if (existing !== checksum) problems.push(`${version} (checksum différent)`);
+  }
+  return problems;
+}

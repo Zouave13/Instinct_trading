@@ -1,0 +1,40 @@
+# Caddy : TLS automatique (Let's Encrypt / ZeroSSL) pour {$DTRADER_DOMAIN}, proxy vers l'API DTrader.
+# Seules les routes nécessaires sont exposées ; tout le reste répond 404.
+# Aucune adresse e-mail ACME n'est requise (optionnelle) : aucune donnée personnelle dans ce fichier.
+
+{$DTRADER_DOMAIN} {
+	request_body {
+		max_size 1MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Cache-Control "no-store"
+		-Server
+	}
+
+	@dtrader path /v1/* /telegram/webhook /health/live
+	handle @dtrader {
+		reverse_proxy api:8080
+	}
+
+	handle {
+		respond 404
+	}
+
+	# Journal d'accès : en-têtes sensibles supprimés (jeton Bearer, secret du webhook Telegram, cookies).
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>headers>Authorization delete
+				request>headers>X-Telegram-Bot-Api-Secret-Token delete
+				request>headers>Cookie delete
+				resp_headers>Set-Cookie delete
+			}
+		}
+	}
+}

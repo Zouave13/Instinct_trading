@@ -1,0 +1,15 @@
+[Unit]
+Description=Sauvegarde chiffrée DTrader (pg_dump + age)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+# Adapter le chemin du dépôt cloné sur le serveur.
+WorkingDirectory=/opt/dtrader/Instinct_trading/deploy
+Environment=BACKUP_AGE_RECIPIENTS_FILE=/etc/dtrader/backup-recipients.txt
+ExecStart=/opt/dtrader/Instinct_trading/deploy/scripts/backup.sh
+User=dtrader
+Group=dtrader
+NoNewPrivileges=true
+PrivateTmp=true

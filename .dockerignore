@@ -1,0 +1,17 @@
+.git
+.github
+node_modules
+dist
+coverage
+tests
+docs
+examples
+backups
+deploy
+scripts
+*.log
+.env
+.env.*
+**/secrets
+**/*.pem
+**/*.key

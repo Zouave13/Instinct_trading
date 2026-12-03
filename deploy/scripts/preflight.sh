@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Inventaire du serveur en LECTURE SEULE (aucune modification, aucun redémarrage).
+# À exécuter sur le serveur avant toute installation ; joindre la sortie (sans secret) au suivi.
+set -uo pipefail
+section() { printf '\n=== %s ===\n' "$1"; }
+
+section "Système"
+. /etc/os-release 2>/dev/null && echo "OS : ${PRETTY_NAME:-inconnu}"
+echo "Noyau : $(uname -r) | Architecture : $(uname -m)"
+echo "CPU : $(nproc) | Mémoire : $(free -h 2>/dev/null | awk '/^Mem:/{print $2" total, "$7" disponible"}')"
+df -h / /var/lib/docker 2>/dev/null | sed 1d | awk '{print "Disque " $6 " : " $4 " libres sur " $2}'
+echo "Horloge : $(timedatectl show -p NTPSynchronized --value 2>/dev/null | sed 's/yes/synchronisée (NTP)/;s/no/NON synchronisée/')"
+echo "Fuseau système : $(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null)"
+
+section "Localisation réelle (fournisseur)"
+# Métadonnées Hetzner Cloud (absentes sur un serveur dédié) : zone de disponibilité et région.
+az=$(curl -fsS --max-time 2 http://169.254.169.254/hetzner/v1/metadata/availability-zone 2>/dev/null || true)
+rg=$(curl -fsS --max-time 2 http://169.254.169.254/hetzner/v1/metadata/region 2>/dev/null || true)
+if [ -n "$az" ]; then
+  echo "Hetzner Cloud : zone=$az région=$rg"
+  case "$az" in
+    fsn1*|nbg1*) echo "=> Allemagne (DE)";;
+    hel1*) echo "=> Finlande (FI)";;
+    ash*) echo "=> États-Unis, Virginie (US)";;
+    hil*) echo "=> États-Unis, Oregon (US)";;
+    sin*) echo "=> Singapour (SG)";;
+    *) echo "=> zone non reconnue : vérifier dans la console Hetzner";;
+  esac
+else
+  echo "Pas de métadonnées Hetzner Cloud (serveur dédié ou autre fournisseur) : vérifier le datacenter dans la console Hetzner Robot."
+fi
+echo "Note : à notre connaissance Hetzner n'exploite pas de datacenter en Norvège ; une annonce « Norvège » doit être confirmée."
+
+section "Geoblock Polymarket vu depuis ce serveur (indicatif, ne prouve pas l'éligibilité de l'utilisateur)"
+curl -fsS --max-time 10 https://polymarket.com/api/geoblock 2>/dev/null | sed -E 's/"ip":"[^"]*"/"ip":"<masqué>"/' || echo "indisponible"
+echo
+
+section "Docker"
+docker --version 2>/dev/null || echo "Docker absent"
+docker compose version 2>/dev/null || echo "Docker Compose v2 absent"
+echo "Conteneurs existants (à préserver) :"
+docker ps --format '  {{.Names}}  {{.Image}}  {{.Ports}}' 2>/dev/null || true
+echo "Projets Compose existants :"
+docker compose ls 2>/dev/null || true
+
+section "Ports en écoute (80/443 déjà utilisés => ne pas activer le profil caddy)"
+ss -ltnpH 2>/dev/null | awk '{print "  " $4 "  " $6}' | sort -u
+for p in 80 443 18080; do
+  if ss -ltnH "( sport = :$p )" 2>/dev/null | grep -q .; then echo "Port $p : OCCUPÉ"; else echo "Port $p : libre"; fi
+done
+
+section "Pare-feu"
+if command -v ufw >/dev/null; then ufw status verbose 2>/dev/null || echo "ufw : droits insuffisants (sudo)"; else echo "ufw absent"; fi
+command -v nft >/dev/null && echo "nftables : $(nft list tables 2>/dev/null | wc -l) table(s)"
+echo "Rappel : Docker publie ses ports en contournant ufw ; DTrader ne publie que 80/443 (caddy) et 127.0.0.1:18080."
+
+section "SSH"
+sshd -T 2>/dev/null | grep -Ei '^(permitrootlogin|passwordauthentication|pubkeyauthentication|port) ' || echo "sshd -T nécessite sudo"
+
+section "Outils requis"
+for t in git openssl age curl; do printf '  %-8s %s\n' "$t" "$(command -v $t >/dev/null && echo présent || echo ABSENT)"; done

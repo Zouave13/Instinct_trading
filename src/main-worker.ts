@@ -1,3 +1,4 @@
+import { writeFile } from "node:fs/promises";
 import { bootstrap } from "./bootstrap.js";
 import { ensureTelegramPrincipal } from "./security/principals.js";
 import { GrammyTelegramClient } from "./telegram/client.js";
@@ -12,6 +13,8 @@ import { Reconciler } from "./workers/reconciler.js";
 import { maybeSendNoonReport } from "./workers/report.js";
 import { TelegramWorker } from "./workers/telegram-worker.js";
 import { TELEGRAM_WEBHOOK_PATH } from "./api/routes/telegram-webhook.js";
+
+const HEARTBEAT_FILE = process.env.WORKER_HEARTBEAT_FILE ?? "/tmp/dtrader-worker-heartbeat";
 
 const rt = await bootstrap("worker");
 const { db, logger, config, services } = rt;
@@ -138,7 +141,11 @@ every("housekeeping", 3600, async () => {
   await db.query("DELETE FROM telegram_pending_actions WHERE expires_at < now() - interval '1 day'");
   await db.query("DELETE FROM telegram_updates WHERE status IN ('done','ignored') AND received_at < now() - interval '30 days'");
 });
-every("worker_heartbeat", 30, () => setHealth(db, "worker", "ok", { pid: process.pid }));
+every("worker_heartbeat", 30, async () => {
+  await setHealth(db, "worker", "ok", { pid: process.pid });
+  // Fichier de vie local pour le healthcheck du conteneur (aucune donnée sensible).
+  await writeFile(HEARTBEAT_FILE, new Date().toISOString()).catch(() => undefined);
+}, true);
 
 async function shutdown(signal: string) {
   if (stopping) return;
@@ -155,3 +162,4 @@ async function shutdown(signal: string) {
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 logger.info("worker DTrader démarré");
+

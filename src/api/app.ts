@@ -21,6 +21,8 @@ export type AppDeps = {
   config: AppConfig;
   logger: Logger;
   services: Services;
+  /** Observateur des routes déclarées (utilisé par la vérification de cohérence OpenAPI). */
+  onRoute?: (method: string, url: string) => void;
 };
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
@@ -38,6 +40,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
 
   app.decorateRequest("principal", null);
+  if (deps.onRoute) {
+    const observe = deps.onRoute;
+    app.addHook("onRoute", (r) => {
+      for (const m of Array.isArray(r.method) ? r.method : [r.method]) observe(String(m), r.url);
+    });
+  }
 
   // JSON uniquement : on retire le parseur text/plain par défaut.
   app.removeContentTypeParser("text/plain");
