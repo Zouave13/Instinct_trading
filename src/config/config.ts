@@ -68,6 +68,11 @@ const EnvSchema = z.object({
     .optional(),
   POLYMARKET_SIGNER_KEY_FILE: z.string().optional(),
   POLYMARKET_SIGNER_KIND: z.enum(["session_key", "owner_eoa"]).default("session_key"),
+  // Date d'expiration de la session key (validUntil renvoyé à l'autorisation ; 180 jours). Surveillée par le worker.
+  POLYMARKET_SESSION_KEY_EXPIRES_AT: z
+    .string()
+    .refine((v) => /^\d{4}-\d{2}-\d{2}(T[\d:.]+(Z|[+-]\d{2}:\d{2}))?$/.test(v) && !Number.isNaN(Date.parse(v)), "date ISO 8601 attendue (ex. 2027-06-01T00:00:00Z)")
+    .optional(),
   POLYMARKET_BUILDER_CODE: z
     .string()
     .regex(/^0x[0-9a-fA-F]{64}$/)

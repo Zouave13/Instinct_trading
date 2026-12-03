@@ -47,7 +47,8 @@ export class LiveGateService {
       tradingConfigured: this.trading !== null,
       signerKind: this.trading?.signerKind ?? null,
       geoblock: geo,
-      closedOnlyMode: closedOnly
+      closedOnlyMode: closedOnly,
+      sessionKeyExpiresAt: this.config.POLYMARKET_SESSION_KEY_EXPIRES_AT ?? null
     });
   }
 }

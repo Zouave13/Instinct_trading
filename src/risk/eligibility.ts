@@ -37,7 +37,13 @@ export type LivePrerequisites = {
   signerKind: "session_key" | "owner_eoa" | null;
   geoblock: GeoblockResult | null;
   closedOnlyMode: boolean | null;
+  /** Expiration déclarée de la session key (ISO), null si non renseignée. */
+  sessionKeyExpiresAt?: string | null;
+  now?: Date;
 };
+
+/** Jours restants avant l'expiration d'une session key en deçà desquels une alerte est émise. */
+export const SESSION_KEY_WARN_DAYS = 14;
 
 export type LiveGateResult = {
   can_activate: boolean;
@@ -65,6 +71,13 @@ export function evaluateLiveGate(p: LivePrerequisites): LiveGateResult {
   if (p.signerKind === "owner_eoa") warnings.push("Le signer est la clé du propriétaire : une session key (sans pouvoir de retrait) est recommandée");
   if (!p.geoblock || p.geoblock.blocked === null) reasons.push("Vérification geoblock du serveur indisponible");
   else if (p.geoblock.blocked) reasons.push("Le serveur est géobloqué par Polymarket (aucun contournement)");
+  if (p.signerKind === "session_key") {
+    const exp = p.sessionKeyExpiresAt ? Date.parse(p.sessionKeyExpiresAt) : NaN;
+    const now = (p.now ?? new Date()).getTime();
+    if (Number.isNaN(exp)) warnings.push("Expiration de la session key non renseignée (POLYMARKET_SESSION_KEY_EXPIRES_AT) : non surveillée");
+    else if (exp <= now) reasons.push("Session key expirée : en autoriser une nouvelle (docs/compte-polymarket.md)");
+    else if (exp - now < SESSION_KEY_WARN_DAYS * 86_400_000) warnings.push(`Session key expirant dans moins de ${SESSION_KEY_WARN_DAYS} jours (${new Date(exp).toISOString()})`);
+  }
   if (p.closedOnlyMode === true) warnings.push("Compte en mode close-only côté Polymarket : seuls les SELL sont possibles");
   if (p.closedOnlyMode === null && p.tradingConfigured) warnings.push("Statut close-only du compte inconnu");
 

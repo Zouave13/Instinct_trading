@@ -6,6 +6,7 @@ import { TelegramCommands } from "./telegram/commands.js";
 import { CallbackDelivery } from "./workers/callbacks.js";
 import { clearJobError, HealthWatch, setHealth, setJobError } from "./workers/health.js";
 import { MarketWatch } from "./workers/market-watch.js";
+import { checkSessionKeyExpiry } from "./workers/session-key.js";
 import { PaperEngine } from "./workers/paper-engine.js";
 import { snapshotPaperPortfolio } from "./workers/portfolio.js";
 import { PriceAlerts } from "./workers/price-alerts.js";
@@ -149,6 +150,9 @@ every("housekeeping", 3600, async () => {
   await db.query("DELETE FROM telegram_pending_actions WHERE expires_at < now() - interval '1 day'");
   await db.query("DELETE FROM telegram_updates WHERE status IN ('done','ignored') AND received_at < now() - interval '30 days'");
 });
+if (rt.trading?.signerKind === "session_key") {
+  every("session_key_expiry", 3600, () => checkSessionKeyExpiry(db, config.POLYMARKET_SESSION_KEY_EXPIRES_AT ?? null));
+}
 // Alerte Telegram + événement system.degraded sur dégradation durable d'un composant, puis rétablissement.
 const healthWatch = new HealthWatch({ db, notifier: services.notifier });
 every("health_watch", 60, () => healthWatch.check(), false);

@@ -67,3 +67,20 @@ describe("surveillance de santé", () => {
     expect(stale.json()).toEqual({ status: "stale" });
   });
 });
+
+describe("expiration de la session key", () => {
+  let h: Harness;
+  beforeEach(async () => {
+    h = await makeHarness();
+  });
+  afterEach(async () => h.close());
+
+  it("ok, puis degraded à moins de 14 jours, puis error une fois expirée", async () => {
+    const { checkSessionKeyExpiry } = await import("../../src/workers/session-key.js");
+    const now = new Date("2026-12-03T00:00:00Z");
+    expect(await checkSessionKeyExpiry(h.db, "2027-05-01T00:00:00Z", now)).toBe("ok");
+    expect(await checkSessionKeyExpiry(h.db, "2026-12-10T00:00:00Z", now)).toBe("degraded");
+    expect(await checkSessionKeyExpiry(h.db, "2026-12-01T00:00:00Z", now)).toBe("error");
+    expect(await checkSessionKeyExpiry(h.db, null, now)).toBe("disabled");
+  });
+});
