@@ -61,8 +61,9 @@ Seules les commandes structurées sont acceptées. Le texte libre est refusé, e
 | `/status` | mode, pause, version de la config de risque, signer, ordres incertains, santé des composants | — |
 | `/balance [paper\|live]` | solde (`[PAPER - fictif]` en paper ; « indisponible » plutôt qu'un faux chiffre) | — |
 | `/positions [paper\|live]` | positions | — |
-| `/orders [active]` | 10 derniers ordres | — |
-| `/fills` | 10 dernières exécutions, avec statut de règlement | — |
+| `/orders [active] [page]` | ordres (10 par page) : état, quantités exécutée et restante, commande `/track` prête à l'emploi | — |
+| `/fills [page]` | exécutions (10 par page) : « exécuté, règlement en cours / miné / RÉGLÉ / ÉCHOUÉ », frais, lien `/track` | — |
+| `/track <client_order_id\|order_uuid\|order_id>` | détail d'un ordre : état, quantités exécutée et restante, prix moyen, frais, exécutions par état de règlement, annulation, réconciliation, identifiants | — |
 | `/search <texte>` | recherche de marchés (textes Polymarket signalés comme non vérifiés) | — |
 | `/market <market_id>` | détail : statut, tick, minimum, issues, asset_id, mécanisme de résolution | — |
 | `/price <market_id> <0\|1\|yes\|no>` | meilleur bid/ask, midpoint, spread, dernier échange, âge du carnet | — |
@@ -86,7 +87,50 @@ La confirmation `/confirm` concerne **uniquement** les ordres préparés depuis 
 - Ils sont notifiés à chaque étape : reçu, refusé, soumis, ouvert, partiellement exécuté, exécuté, annulé, expiré, incertain.
 - Une notification Telegram en échec n'a **aucun** effet sur l'ordre : elle n'est jamais une raison de le resoumettre.
 
-## 5. Notifications envoyées
+## Santé du bot (ce que mesure chaque composant)
+
+| Composant | Mesure | ok | degraded / error |
+| --- | --- | --- | --- |
+| `telegram` | **envoi** (outbox : réponses, notifications, alertes), recalculé toutes les 30 s d'après l'outbox | aucun message en attente depuis plus de 2 min, aucun abandon dans l'heure | `degraded` : message en attente depuis plus de 2 min ; `error` : message abandonné après 8 essais dans l'heure |
+| `telegram_webhook` | **réception** (configuration chez Telegram), contrôlée toutes les 60 s | URL attendue, aucune erreur de livraison depuis 10 min | `degraded` : URL différente ou absente sur **2 contrôles consécutifs**, ou erreur de livraison de moins de 10 min ; `error` : API Telegram injoignable |
+| `telegram_updates` | traitement des messages reçus | — | `error` si la tâche échoue (levé au succès suivant) |
+
+Correctifs du 2026-12-03 :
+- `telegram` n'était jamais mis à jour une fois le bot activé : il restait sur `disabled`.
+- Une erreur ancienne conservée par Telegram (`last_error_message`) maintenait l'état `degraded`.
+- L'activation recréait le worker **avant** d'enregistrer le webhook, ce qui provoquait un faux incident au premier contrôle. Le nouvel ordre est : API, puis webhook, puis worker. En plus, une URL incorrecte n'est signalée qu'au 2e contrôle consécutif, soit environ 1 min.
+
+Un incident durable (plus de 60 s) déclenche une alerte et un événement `system.degraded`, puis un message de rétablissement. Si l'envoi Telegram lui-même est en panne, l'alerte reste en file jusqu'au rétablissement. La sonde externe `/health/worker` couvre l'arrêt du worker.
+
+## Matrice de vérification des commandes
+
+Pour toutes les commandes :
+- même contrôle d'accès : `user_id` ET `chat_id` autorisés, conversation privée ;
+- un argument invalide donne un « Usage » ou « Paramètres invalides » ; aucune action n'est effectuée ;
+- une source Polymarket indisponible donne « Indisponible (…) — Aucune action effectuée » ;
+- une erreur inattendue donne « Erreur interne (référence) » ;
+- les réponses ne contiennent aucun secret, et les réponses longues sont découpées sans troncature.
+
+| Commande | Implémentée | Test automatisé | Test réel (bot de production) |
+| --- | --- | --- | --- |
+| `/help`, `/status` | oui | oui | fonctionnement général confirmé |
+| `/balance`, `/positions` | oui | oui (paper ; live simulé) | à faire, compte configuré |
+| `/orders`, `/track`, `/fills` | oui | oui (pagination, identifiants, règlement) | à faire |
+| `/search`, `/market`, `/price`, `/book` | oui | oui (issues yes/no, règles, source indisponible) | à faire (scénario §5) |
+| `/order` + `/confirm` | oui | oui (code à usage unique, 2 min, lié au chat et à l'utilisateur, aucun ordre si mal formé) | à faire, après activation live et sur votre accord |
+| `/cancel`, `/cancel_all` | oui | oui (périmètre : ordres DTrader uniquement, un par un) | à faire |
+| `/pause`, `/resume` | oui | oui (pause n'annule rien ; annulation toujours possible) | à faire |
+| `/risk`, `/report`, `/mode` | oui | oui | à faire |
+
+## 5. Scénario de vérification réelle (lecture seule, aucun ordre)
+
+1. `/status` : mode, wallet, signer, raisons qui bloquent encore la soumission live.
+2. `/search <sujet>`, puis `/market <market_id>` : issues `0 (= yes)` et `1 (= no)` avec leurs `asset_id`, extrait des règles.
+3. `/price <market_id> yes` et `/book <market_id> yes` : même asset que celui affiché par `/market`.
+4. `/balance`, `/positions` : chiffres réels avec leur source. « Indisponible » indique une lecture impossible, à distinguer d'une liste vide.
+5. `/orders`, `/fills` : une liste vide est correcte tant qu'aucun ordre n'a été passé par DTrader.
+
+## 6. Notifications envoyées
 
 Toutes passent par une **outbox** durable : un échec temporaire de Telegram est réessayé, sans perte ni doublon.
 - changements d'état d'ordre et exécutions (`[PAPER]` en paper) ;

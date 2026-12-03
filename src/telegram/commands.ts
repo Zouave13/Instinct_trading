@@ -5,7 +5,7 @@ import { DTraderError } from "../domain/errors.js";
 import type { Db } from "../persistence/db.js";
 import type { Principal } from "../security/principals.js";
 import { audit } from "../security/principals.js";
-import { formatOrderNotification } from "../services/ledger.js";
+import { formatOrderNotification, presentOrder } from "../services/ledger.js";
 import type { Actor, PlaceOrderInput } from "../services/order-service.js";
 import { PlaceOrderSchema } from "../services/order-service.js";
 import type { Services } from "../services/services.js";
@@ -14,14 +14,26 @@ import { fmtNum, untrusted } from "./format.js";
 
 export type IncomingMessage = { updateId: number; chatId: string; userId: string; text: string; chatType?: string };
 
+const UNAVAILABLE = new Set(["upstream_indisponible", "donnees_perimees", "rate_limited", "erreur_interne"]);
+
+const SETTLEMENT_LABELS: Record<string, string> = {
+  matched: "exécuté, règlement en cours",
+  mined: "exécuté, transaction minée",
+  confirmed: "exécuté et RÉGLÉ",
+  retrying: "exécuté, règlement en nouvel essai",
+  failed: "RÈGLEMENT ÉCHOUÉ (non comptabilisé)",
+  simulated: "simulé (paper)"
+};
+
 /** Menu Telegram (setMyCommands) : mêmes commandes que l'aide. */
 export const BOT_COMMANDS: { command: string; description: string }[] = [
   { command: "help", description: "Aide et syntaxe des commandes" },
   { command: "status", description: "Mode, pause, signer, santé des composants" },
   { command: "balance", description: "Solde (cash, réservé, disponible)" },
   { command: "positions", description: "Positions" },
-  { command: "orders", description: "Derniers ordres (/orders active)" },
-  { command: "fills", description: "Dernières exécutions" },
+  { command: "orders", description: "Ordres : /orders [active] [page]" },
+  { command: "track", description: "Suivi d'un ordre : /track id" },
+  { command: "fills", description: "Exécutions et règlement : /fills [page]" },
   { command: "search", description: "Rechercher des marchés : /search texte" },
   { command: "market", description: "Détail : /market market_id" },
   { command: "price", description: "Prix : /price market_id yes|no" },
@@ -41,8 +53,9 @@ export const HELP = [
   "/status - état, mode, santé",
   "/balance [paper|live] - solde",
   "/positions [paper|live] - positions",
-  "/orders [active] - derniers ordres",
-  "/fills - dernières exécutions",
+  "/orders [active] [page] - ordres (10 par page) avec leur client_order_id",
+  "/track <client_order_id|order_uuid|order_id> - détail et suivi d'un ordre",
+  "/fills [page] - exécutions et état de règlement (10 par page)",
   "/search <texte> - rechercher des marchés",
   "/market <market_id> - détail d'un marché",
   "/price <market_id> <outcome:0|1|yes|no> - meilleur bid/ask, midpoint, spread, dernier échange",
@@ -70,6 +83,7 @@ export class TelegramCommands {
       principal: Principal;
       allowedUserIds: string[];
       allowedChatIds: string[];
+      logger?: { error: (obj: unknown, msg: string) => void };
     }
   ) {}
 
@@ -96,9 +110,14 @@ export class TelegramCommands {
     try {
       return await this.dispatch(m, cmd, args);
     } catch (err) {
-      if (err instanceof DTraderError) return `Refusé (${err.code}) : ${err.message}`;
-      if (err instanceof ZodError) return `Paramètres invalides : ${err.issues.map((i) => `${i.path.join(".")} ${i.message}`).join(" ; ").slice(0, 300)}`;
-      throw err;
+      if (err instanceof DTraderError) {
+        // Source indisponible : ce n'est pas un refus métier ; aucune action n'a été effectuée.
+        if (UNAVAILABLE.has(err.code)) return `Indisponible (${err.code}) : ${err.message}\nAucune action effectuée. Réessayer plus tard.`;
+        return `Refusé (${err.code}) : ${err.message}`;
+      }
+      if (err instanceof ZodError) return `Paramètres invalides : ${err.issues.map((i) => `${i.path.join(".")} ${i.message}`).join(" ; ").slice(0, 300)}\nAucune action effectuée.`;
+      this.deps.logger?.error({ err, update_id: m.updateId }, "commande Telegram en échec");
+      return `Erreur interne (référence tg_${m.updateId}). Aucune action effectuée.`;
     }
   }
 
@@ -117,7 +136,8 @@ export class TelegramCommands {
         return [
           `Mode : ${st.mode}${st.paused ? ` (PAUSE : ${st.paused_reason ?? ""})` : ""}`,
           `Config risque : v${st.risk_config_version}`,
-          `Signer live : ${st.trading_configured ? st.signer_kind : "non configuré"}`,
+          `Wallet : ${(st.polymarket as { wallet_address: string | null }).wallet_address ?? "non configuré"} | signer : ${st.trading_configured ? `${st.signer_kind} (${(st.polymarket as { wallet_type: string | null }).wallet_type ?? "?"})` : "non configuré"}`,
+          `Soumission live : ${(st.live_submission as { enabled: boolean }).enabled ? "ACTIVE" : "bloquée"}${(st.live_submission as { blocking_reasons: string[] }).blocking_reasons.length ? `\n- ${(st.live_submission as { blocking_reasons: string[] }).blocking_reasons.slice(0, 8).join("\n- ")}` : ""}`,
           `Ordres incertains : ${st.unknown_orders}`,
           `Composants :\n${comps || "- (aucun heartbeat)"}`
         ].join("\n");
@@ -135,14 +155,50 @@ export class TelegramCommands {
         return `${p.simulated ? "[PAPER] " : ""}Positions (${p.source}) :\n` + rows.map((r) => `- ${r.size} × ${untrusted(r.outcome_label ?? r.outcome ?? "?", 40)} (marché ${r.market_id ?? "?"}) prix ${fmtNum(r.mark_price ?? r.current_price ?? null)}`).join("\n");
       }
       case "orders": {
-        const list = await s.accounts.listOrders(undefined, { state: args === "active" ? "active" : undefined, limit: 10 });
-        if (list.orders.length === 0) return "Aucun ordre.";
-        return list.orders.map((o) => `- ${o.state} ${o.side} ${o.quantity}@${o.limit_price} exéc ${o.filled_quantity} [${o.client_order_id}] ${o.order_uuid}`).join("\n");
+        const parts = args.split(/\s+/).filter(Boolean);
+        const active = parts.includes("active");
+        const pageArg = parts.find((x) => x !== "active");
+        if (pageArg !== undefined && !/^[1-9]$|^10$/.test(pageArg)) return "Usage : /orders [active] [page 1-10]";
+        const page = pageArg ? Number(pageArg) : 1;
+        const list = await s.accounts.listOrders(undefined, { state: active ? "active" : undefined, limit: page * 10 + 1 });
+        const rows = list.orders.slice((page - 1) * 10, page * 10);
+        if (rows.length === 0) return page === 1 ? `Aucun ordre${active ? " actif" : ""}.` : "Aucun ordre sur cette page.";
+        const more = list.orders.length > page * 10 ? `\nSuite : /orders${active ? " active" : ""} ${page + 1}` : "";
+        return rows
+          .map((o) => `${o.simulated ? "[PAPER] " : ""}${o.state} ${o.side.toUpperCase()} ${o.quantity} @ ${o.limit_price} | exécuté ${o.filled_quantity}, restant ${o.remaining_quantity}\n  /track ${o.client_order_id}`)
+          .join("\n") + more;
+      }
+      case "track": {
+        if (!args || args.includes(" ")) return "Usage : /track <client_order_id|order_uuid|order_id>";
+        const row = /^[0-9a-f]{8}-[0-9a-f-]{27}$|^0x[0-9a-fA-F]{64}$|^paper:/.test(args) ? await s.orders.findOrder(args) : await s.orders.findByClientOrderId(args);
+        const o = presentOrder(row);
+        const fills = await this.deps.db.query<{ settlement_status: string; n: string; qty: string }>(
+          "SELECT settlement_status, COUNT(*) AS n, SUM(quantity) AS qty FROM fills WHERE order_uuid = $1 GROUP BY settlement_status ORDER BY settlement_status",
+          [row.id]
+        );
+        return [
+          `${o.simulated ? "[PAPER]" : "[LIVE]"} Ordre ${o.state}${o.cancel_state ? ` | annulation : ${o.cancel_state}` : ""}${o.reconcile_state !== "none" ? ` | réconciliation : ${o.reconcile_state}` : ""}`,
+          `${o.side.toUpperCase()} ${o.quantity} × « ${untrusted(o.outcome_label, 30)} » @ ${o.limit_price} (marché ${o.market_id}, ${o.time_in_force}${o.post_only ? ", post-only" : ""})`,
+          `Exécuté ${o.filled_quantity}${o.average_fill_price ? ` @ moy. ${o.average_fill_price}` : ""} | restant ${o.remaining_quantity} | frais ${o.fees_paid}`,
+          fills.rows.length ? `Exécutions : ${fills.rows.map((f) => `${f.n} × ${SETTLEMENT_LABELS[f.settlement_status] ?? f.settlement_status} (${new D(f.qty).toFixed()} parts)`).join(" ; ")}` : "Exécutions : aucune",
+          o.reject_code ? `Motif : ${o.reject_code} - ${untrusted(o.reject_reason, 200)}` : "",
+          `client_order_id ${o.client_order_id}`,
+          `order_uuid ${o.order_uuid}`,
+          `order_id ${o.order_id ?? "(pas encore attribué)"}`,
+          `Créé ${o.created_at} | mis à jour ${o.updated_at}`,
+          o.state === "unknown" ? "Issue incertaine : aucune resoumission automatique ; réconciliation en cours." : ""
+        ].filter(Boolean).join("\n");
       }
       case "fills": {
-        const f = await s.accounts.listFills(undefined, { limit: 10 });
-        if (f.fills.length === 0) return "Aucune exécution.";
-        return f.fills.map((x) => `- ${x.side} ${x.quantity}@${x.price} ${x.settlement_status} (${x.matched_at})`).join("\n");
+        if (args && !/^([1-9]|10)$/.test(args)) return "Usage : /fills [page 1-10]";
+        const page = args ? Number(args) : 1;
+        const f = await s.accounts.listFills(undefined, { limit: page * 10 + 1 });
+        const rows = f.fills.slice((page - 1) * 10, page * 10);
+        if (rows.length === 0) return page === 1 ? "Aucune exécution." : "Aucune exécution sur cette page.";
+        const more = f.fills.length > page * 10 ? `\nSuite : /fills ${page + 1}` : "";
+        return rows
+          .map((x) => `${x.side.toUpperCase()} ${x.quantity} @ ${x.price}${x.fee ? ` (frais ${x.fee})` : ""} — ${SETTLEMENT_LABELS[x.settlement_status] ?? x.settlement_status}\n  ${x.matched_at}${x.client_order_id ? ` | /track ${x.client_order_id}` : ""}`)
+          .join("\n") + more;
       }
       case "search": {
         if (args.length < 2 || args.length > 120) return "Usage : /search <texte de 2 à 120 caractères>";
@@ -158,9 +214,10 @@ export class TelegramCommands {
           `[${mk.market_id}] ${untrusted(mk.question, 200)}`,
           `Statut : ${mk.status.closed ? "fermé" : mk.status.accepting_orders ? "accepte les ordres" : "n'accepte pas d'ordres"} | fin ${fmtNum(mk.end_date)}`,
           `Protocole ${fmtNum(mk.protocol_version)} | tick ${fmtNum(mk.trading.tick_size)} | min ${fmtNum(mk.trading.min_order_size)} parts`,
-          ...mk.outcomes.map((o) => `Outcome ${o.index} ${untrusted(o.label, 30)} : ${o.asset_type ?? "?"} ${o.asset_id ?? "n/d"}`),
+          ...mk.outcomes.map((o) => `Issue ${o.index}${o.index === 0 ? " (= yes)" : o.index === 1 ? " (= no)" : ""} « ${untrusted(o.label, 30)} » : ${o.asset_type ?? "?"} ${o.asset_id ?? "n/d"}`),
           `Résolution : ${mk.resolution.mechanism}`,
-          mk.url ? `URL : ${mk.url}` : ""
+          `Règles (extrait, texte Polymarket non vérifié) : ${untrusted(mk.rules_text, 600)}`,
+          mk.url ? `Règles complètes : ${mk.url}` : ""
         ].filter(Boolean).join("\n");
       }
       case "price": {

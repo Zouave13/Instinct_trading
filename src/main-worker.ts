@@ -113,12 +113,16 @@ if (config.CALLBACK_URL && config.secrets.callbackSecret) {
 if (config.TELEGRAM_MODE !== "disabled" && config.secrets.telegramBotToken) {
   const client = new GrammyTelegramClient(config.secrets.telegramBotToken);
   const principal = await ensureTelegramPrincipal(db);
-  const commands = new TelegramCommands({ db, services, principal, allowedUserIds: config.TELEGRAM_ALLOWED_USER_IDS, allowedChatIds: config.TELEGRAM_ALLOWED_CHAT_IDS });
+  const commands = new TelegramCommands({ db, services, principal, allowedUserIds: config.TELEGRAM_ALLOWED_USER_IDS, allowedChatIds: config.TELEGRAM_ALLOWED_CHAT_IDS, logger });
   const tg = new TelegramWorker({ db, client, commands, logger });
   every("telegram_updates", 1, () => tg.processUpdates(), true);
-  every("telegram_outbox", 2, () => tg.sendOutbox(), true);
+  every("telegram_outbox", 2, async () => {
+    await tg.sendOutbox();
+    await tg.outboxHealth();
+  }, true);
   const expected = config.TELEGRAM_MODE === "webhook" && config.PUBLIC_BASE_URL ? new URL(TELEGRAM_WEBHOOK_PATH, config.PUBLIC_BASE_URL).toString() : null;
-  every("telegram_webhook_check", 300, () => tg.checkWebhook(expected));
+  // Contrôle toutes les 60 s ; une URL incorrecte n'est signalée qu'au 2e contrôle consécutif (voir checkWebhook).
+  every("telegram_webhook_check", 60, () => tg.checkWebhook(expected));
   if (config.TELEGRAM_MODE === "polling") {
     if (config.NODE_ENV === "production") {
       logger.error("TELEGRAM_MODE=polling refusé en production (utiliser le webhook)");
@@ -142,13 +146,21 @@ if (config.TELEGRAM_MODE !== "disabled" && config.secrets.telegramBotToken) {
     }
   }
 } else {
-  await setHealth(db, "telegram", "disabled", {});
+  await setHealth(db, "telegram", "disabled", { reason: "TELEGRAM_MODE=disabled ou token absent" });
+  await setHealth(db, "telegram_webhook", "disabled", { reason: "TELEGRAM_MODE=disabled ou token absent" });
 }
 
 every("housekeeping", 3600, async () => {
   await db.query("DELETE FROM discovery_refs WHERE expires_at < now() - interval '7 days'");
   await db.query("DELETE FROM telegram_pending_actions WHERE expires_at < now() - interval '1 day'");
   await db.query("DELETE FROM telegram_updates WHERE status IN ('done','ignored') AND received_at < now() - interval '30 days'");
+  // Rétention bornée (le disque du serveur est limité) ; ordres, fills, audit et versions de risque sont conservés.
+  await db.query("DELETE FROM telegram_outbox WHERE status = 'sent' AND created_at < now() - interval '30 days'");
+  await db.query("DELETE FROM telegram_outbox WHERE status = 'failed' AND created_at < now() - interval '90 days'");
+  await db.query("DELETE FROM event_outbox WHERE status IN ('delivered','disabled') AND created_at < now() - interval '30 days'");
+  await db.query("DELETE FROM event_outbox WHERE status = 'dead' AND created_at < now() - interval '90 days'");
+  await db.query("DELETE FROM balance_snapshots WHERE as_of < now() - interval '90 days'");
+  await db.query("DELETE FROM portfolio_snapshots WHERE as_of < now() - interval '400 days'");
 });
 if (rt.trading?.signerKind === "session_key") {
   every("session_key_expiry", 3600, () => checkSessionKeyExpiry(db, config.POLYMARKET_SESSION_KEY_EXPIRES_AT ?? null));

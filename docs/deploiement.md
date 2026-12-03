@@ -369,6 +369,16 @@ dtr docker compose exec -T api node dist/cli/admin.js live-gate
 
 ## 13. Mises à jour et retour arrière
 
+**Mise à jour vers un commit exact**, dont la CI est verte : la même commande que l'installation, qui est idempotente.
+- Elle conserve `.env`, `secrets/`, les volumes (base, certificats), la configuration Telegram et les identités.
+- Elle ne réinstalle rien qui soit déjà en place.
+
+```bash
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/install.sh --commit <SHA complet> --domain dtrader.exemple.fr
+```
+
+**Migrations** : la liste se trouve dans `migrations/`. Un retour arrière vers un commit **antérieur** à une migration déjà appliquée peut échouer au démarrage, car le contrôle de schéma le refuse. Il faut alors restaurer la sauvegarde prise juste avant la migration (runbooks §12). Chaque note de version signale si une migration est incluse.
+
 ```bash
 dtr git fetch origin && dtr git log --oneline -5 origin/claude/amazing-brahmagupta-l43vgh
 ```

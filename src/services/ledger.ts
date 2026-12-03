@@ -182,8 +182,8 @@ export function formatOrderNotification(o: PresentedOrder, previous: string | nu
   const lines = [
     `${tag}Ordre ${STATE_LABELS[o.state] ?? o.state}${previous ? ` (avant : ${previous})` : ""}`,
     `${o.side.toUpperCase()} ${o.quantity} @ ${o.limit_price} - ${o.outcome_label ?? "?"} (marché ${o.market_id})`,
-    `Exécuté : ${o.filled_quantity}${o.average_fill_price ? ` @ moy. ${o.average_fill_price}` : ""}`,
-    `client_order_id : ${o.client_order_id}`
+    `Exécuté : ${o.filled_quantity}${o.average_fill_price ? ` @ moy. ${o.average_fill_price}` : ""} | restant : ${o.remaining_quantity}`,
+    `Suivi : /track ${o.client_order_id}`
   ];
   if (o.reject_code) lines.push(`Motif : ${o.reject_code}${o.reject_reason ? ` - ${o.reject_reason}` : ""}`);
   if (o.state === "unknown") lines.push("Aucune nouvelle soumission automatique. Voir /orders et le runbook.");

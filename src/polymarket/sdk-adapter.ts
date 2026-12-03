@@ -411,7 +411,15 @@ export class SdkTrading implements TradingPort {
     const account = rec((client as AnyRec).account);
     const signerAddress = await inner.getAddress();
     const walletType = str(account.walletType) ?? str(account.type) ?? "unknown";
-    opts.logger.info({ wallet: opts.walletAddress, signer: signerAddress, walletType }, "client Polymarket authentifié");
+    // Relation signer/wallet constatée par Polymarket à l'authentification : elle doit correspondre au type déclaré.
+    // Une clé propriétaire déclarée « session_key » (ou l'inverse) désactive le live plutôt que de tromper les
+    // contrôles et l'affichage des pouvoirs réels de la clé.
+    const signerType = str(account.signerType);
+    const expected = opts.signerKind === "session_key" ? "SESSION_KEY" : "OWNER";
+    if (signerType && signerType !== expected) {
+      throw new Error(`Type de signer constaté par Polymarket (${signerType}) différent de POLYMARKET_SIGNER_KIND=${opts.signerKind}`);
+    }
+    opts.logger.info({ wallet: opts.walletAddress, signer: signerAddress, walletType, signerType: signerType ?? null }, "client Polymarket authentifié");
     return new SdkTrading(client, opts.walletAddress, signerAddress, walletType, opts.signerKind, capture, opts.builderCode);
   }
 
@@ -533,15 +541,6 @@ export class SdkTrading implements TradingPort {
       return toCancelOutcome(r);
     } catch (err) {
       wrapRead(err, "cancel");
-    }
-  }
-
-  async cancelAll(): Promise<CancelOutcome> {
-    try {
-      const r = rec(await this.client.cancelAll!());
-      return toCancelOutcome(r);
-    } catch (err) {
-      wrapRead(err, "cancel_all");
     }
   }
 

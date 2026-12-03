@@ -84,3 +84,60 @@ describe("expiration de la session key", () => {
     expect(await checkSessionKeyExpiry(h.db, null, now)).toBe("disabled");
   });
 });
+
+describe("santé Telegram : définitions et absence de faux incident à l'activation", () => {
+  let h: Harness;
+  beforeEach(async () => {
+    h = await makeHarness();
+  });
+  afterEach(async () => h.close());
+
+  async function makeWorker(info: { url: string; pending_update_count: number; last_error_date?: number; last_error_message?: string }) {
+    const { TelegramWorker } = await import("../../src/workers/telegram-worker.js");
+    const client = {
+      info,
+      async sendMessage() {},
+      async getWebhookInfo() {
+        return this.info;
+      },
+      async setWebhook() {},
+      async deleteWebhook() {},
+      async getUpdates() {
+        return [];
+      }
+    };
+    const commands = { handle: async () => null } as never;
+    return { w: new TelegramWorker({ db: h.db, client, commands, logger: h.logger }), client };
+  }
+  const URL_OK = "https://dtrader.example.fr/telegram/webhook";
+
+  it("webhook : URL absente au 1er contrôle (activation) -> ok ; au 2e contrôle consécutif -> degraded ; corrigée -> ok", async () => {
+    const { w, client } = await makeWorker({ url: "", pending_update_count: 0 });
+    expect(await w.checkWebhook(URL_OK)).toBe("ok");
+    expect(await w.checkWebhook(URL_OK)).toBe("degraded");
+    client.info = { url: URL_OK, pending_update_count: 0 };
+    expect(await w.checkWebhook(URL_OK)).toBe("ok");
+    client.info = { url: "https://autre.example/hook", pending_update_count: 0 };
+    expect(await w.checkWebhook(URL_OK)).toBe("ok");
+    expect(await w.checkWebhook(URL_OK)).toBe("degraded");
+  });
+
+  it("webhook : erreur de livraison récente -> degraded immédiat ; erreur ancienne -> ok", async () => {
+    const now = Date.now();
+    const { w, client } = await makeWorker({ url: URL_OK, pending_update_count: 3, last_error_date: Math.floor(now / 1000) - 60, last_error_message: "Wrong response from the webhook: 502" });
+    expect(await w.checkWebhook(URL_OK, now)).toBe("degraded");
+    client.info = { url: URL_OK, pending_update_count: 0, last_error_date: Math.floor(now / 1000) - 3600, last_error_message: "Wrong response from the webhook: 502" };
+    expect(await w.checkWebhook(URL_OK, now)).toBe("ok");
+  });
+
+  it("envoi (composant telegram) : mesuré sur l'outbox, jamais « ok » par défaut", async () => {
+    const { w } = await makeWorker({ url: URL_OK, pending_update_count: 0 });
+    expect(await w.outboxHealth(true)).toBe("ok");
+    await h.db.query("INSERT INTO telegram_outbox (chat_id, text, created_at) VALUES (1, 'x', now() - interval '5 minutes')");
+    expect(await w.outboxHealth(true)).toBe("degraded");
+    await h.db.query("UPDATE telegram_outbox SET status = 'failed'");
+    expect(await w.outboxHealth(true)).toBe("error");
+    const row = await h.db.query<{ status: string }>("SELECT status FROM component_health WHERE component = 'telegram'");
+    expect(row.rows[0]!.status).toBe("error");
+  });
+});

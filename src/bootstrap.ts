@@ -10,6 +10,7 @@ import { pendingMigrations } from "./persistence/migrate.js";
 import type { MarketDataPort, TradingPort } from "./polymarket/port.js";
 import { SdkMarketData, SdkTrading } from "./polymarket/sdk-adapter.js";
 import { registerSecret } from "./security/redact.js";
+import { setHealth } from "./workers/health.js";
 import type { Services } from "./services/services.js";
 import { buildServices } from "./services/services.js";
 
@@ -42,13 +43,16 @@ export async function bootstrap(component: string): Promise<Runtime> {
         ...(config.POLYMARKET_BUILDER_CODE ? { builderCode: config.POLYMARKET_BUILDER_CODE } : {}),
         logger
       });
+      await setHealth(db, "polymarket_signer", "ok", { wallet_type: trading.walletType, signer_kind: trading.signerKind });
     } catch (err) {
       // Démarrage en lecture seule plutôt qu'en échec : le live restera bloqué (prérequis non satisfaits).
       logger.error({ err }, "client Polymarket authentifié indisponible : live désactivé");
       trading = null;
+      await setHealth(db, "polymarket_signer", "error", { reason: err instanceof Error ? err.message.slice(0, 200) : "erreur" });
     }
   } else {
     logger.info("aucun signer Polymarket configuré : lecture publique uniquement");
+    await setHealth(db, "polymarket_signer", "disabled", { reason: "wallet ou fichier de clé non configuré" });
   }
   const services = buildServices({ db, config, logger, marketData, trading });
   return { config, logger, db, services, marketData, trading };

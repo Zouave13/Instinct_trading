@@ -91,8 +91,6 @@ export interface TradingPort {
   /** Ne réessaie jamais. Lève UncertainSubmissionError si l'issue est inconnue. */
   postOrder(prepared: PreparedOrder): Promise<PostOrderOutcome>;
   cancelOrder(orderId: string): Promise<CancelOutcome>;
-  /** Annule les ordres associés aux credentials de ce signer (pas ceux des autres signers). */
-  cancelAll(): Promise<CancelOutcome>;
   fetchClosedOnlyMode(): Promise<boolean>;
   /** Contrôles d'éligibilité exposés par l'API pour ce compte, si disponibles. */
   describeVisibility(): { orders: string; trades: string; notifications: string };

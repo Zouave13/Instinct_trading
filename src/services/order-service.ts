@@ -582,14 +582,9 @@ export class OrderService {
       `SELECT * FROM orders WHERE mode = $1 AND state IN ('unknown','open','partially_filled','submitting') ORDER BY created_at`,
       [accountMode]
     );
-    if (accountMode === "live" && this.deps.trading && rows.length > 0) {
-      // Annulation globale côté Polymarket (ordres de CE signer uniquement), puis réconciliation individuelle.
-      try {
-        await this.deps.trading.cancelAll();
-      } catch (err) {
-        this.deps.logger.warn({ err }, "cancelAll Polymarket en échec ; annulations individuelles tentées");
-      }
-    }
+    // Périmètre STRICT : uniquement les ordres actifs enregistrés par DTrader pour le mode courant, annulés un par
+    // un par leur identifiant. Aucun « cancel all » Polymarket : avec un signer propriétaire, il annulerait aussi
+    // les ordres passés hors DTrader (site, autre outil). Aucune position n'est liquidée.
     for (const r of rows) {
       try {
         const out = await this.cancel(actor, { order_id: r.id });

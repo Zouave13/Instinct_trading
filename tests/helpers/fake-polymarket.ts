@@ -200,14 +200,6 @@ export class FakeTrading implements TradingPort {
     o.status = "canceled";
     return { canceled: [id], notCanceled: {} };
   }
-  async cancelAll(): Promise<CancelOutcome> {
-    const canceled: string[] = [];
-    for (const o of this.remote.values()) if (o.status === "live") {
-      o.status = "canceled";
-      canceled.push(o.order_id);
-    }
-    return { canceled, notCanceled: {} };
-  }
   async fetchClosedOnlyMode() {
     return this.closedOnly;
   }

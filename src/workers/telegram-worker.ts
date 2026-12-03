@@ -4,6 +4,23 @@ import type { TelegramClient } from "../telegram/client.js";
 import type { TelegramCommands } from "../telegram/commands.js";
 import { setHealth } from "./health.js";
 
+/** Découpe un texte en messages de 3 900 caractères maximum, aux fins de ligne si possible. */
+export function splitMessage(text: string, max = 3900): string[] {
+  const out: string[] = [];
+  let cur = "";
+  for (const line of text.split("\n")) {
+    const pieces = line.length > max ? line.match(new RegExp(`.{1,${max}}`, "gs")) ?? [line] : [line];
+    for (const piece of pieces) {
+      if (cur.length + piece.length + 1 > max) {
+        out.push(cur);
+        cur = piece;
+      } else cur = cur ? `${cur}\n${piece}` : piece;
+    }
+  }
+  if (cur) out.push(cur);
+  return out.length ? out : [""];
+}
+
 /**
  * File Telegram entrante (updates persistés par le webhook ou le polling de dev) et sortante (outbox).
  * Chaque update est traité au plus une fois avec succès (statut persistant) ; réessais bornés.
@@ -41,10 +58,14 @@ export class TelegramWorker {
           continue;
         }
         // Réponse via l'outbox (dédoublonnée par update_id) puis marquage « done » dans la même transaction logique.
-        await db.query(
-          `INSERT INTO telegram_outbox (chat_id, text, dedupe_key) VALUES ($1, $2, $3) ON CONFLICT (dedupe_key) DO NOTHING`,
-          [String(chatId), reply.slice(0, 4000), `reply:${r.update_id}`]
-        );
+        // Réponse longue : découpée en plusieurs messages aux fins de ligne (limite Telegram 4096), jamais tronquée.
+        const chunks = splitMessage(reply);
+        for (const [i, chunk] of chunks.entries()) {
+          await db.query(
+            `INSERT INTO telegram_outbox (chat_id, text, dedupe_key) VALUES ($1, $2, $3) ON CONFLICT (dedupe_key) DO NOTHING`,
+            [String(chatId), chunk, i === 0 ? `reply:${r.update_id}` : `reply:${r.update_id}:${i}`]
+          );
+        }
         await db.query("UPDATE telegram_updates SET status = 'done', processed_at = now(), error = NULL WHERE update_id = $1", [r.update_id]);
       } catch (err) {
         this.deps.logger.error({ err, update_id: r.update_id }, "traitement d'un update Telegram en échec");
@@ -98,19 +119,69 @@ export class TelegramWorker {
     return updates.length;
   }
 
-  async checkWebhook(expectedUrl: string | null): Promise<void> {
+  /**
+   * Composant « telegram_webhook » = réception des messages (configuration côté Telegram) :
+   *  - URL enregistrée différente de l'URL attendue (absente, supprimée, autre) : constatée sur DEUX contrôles
+   *    consécutifs avant « degraded », pour ne pas signaler la fenêtre normale d'activation (recréation puis
+   *    enregistrement du webhook) ; une vraie erreur de configuration est signalée au 2e contrôle (≈ 1 min) ;
+   *  - erreur de livraison RÉCENTE (last_error_date < 10 min) : « degraded » immédiat. Telegram conserve la
+   *    dernière erreur indéfiniment : une erreur ancienne, suivie de livraisons réussies, n'est plus une panne ;
+   *  - API Telegram injoignable : « error ».
+   */
+  private webhookMismatches = 0;
+
+  async checkWebhook(expectedUrl: string | null, now = Date.now()): Promise<"ok" | "degraded" | "error"> {
     try {
       const info = await this.deps.client.getWebhookInfo();
-      const ok = expectedUrl ? info.url === expectedUrl : info.url === "";
-      await setHealth(this.deps.db, "telegram_webhook", ok && !info.last_error_message ? "ok" : "degraded", {
-        url_matches: ok,
+      const urlMatches = expectedUrl ? info.url === expectedUrl : info.url === "";
+      this.webhookMismatches = urlMatches ? 0 : this.webhookMismatches + 1;
+      const lastErrorAgeS = info.last_error_date ? Math.round(now / 1000 - info.last_error_date) : null;
+      const recentError = lastErrorAgeS !== null && lastErrorAgeS < 600;
+      const status = this.webhookMismatches >= 2 || recentError ? "degraded" : "ok";
+      await setHealth(this.deps.db, "telegram_webhook", status, {
+        url_matches: urlMatches,
+        mismatch_checks: this.webhookMismatches,
         pending_update_count: info.pending_update_count,
-        last_error_date: info.last_error_date ?? null,
+        last_error_age_seconds: lastErrorAgeS,
         last_error_message: info.last_error_message ? info.last_error_message.slice(0, 200) : null
       });
+      return status;
     } catch (err) {
       this.deps.logger.warn({ err }, "getWebhookInfo en échec");
-      await setHealth(this.deps.db, "telegram_webhook", "error", {});
+      await setHealth(this.deps.db, "telegram_webhook", "error", { reason: "API Telegram injoignable" });
+      return "error";
     }
+  }
+
+  /**
+   * Composant « telegram » = ENVOI des messages (réponses, notifications, alertes) via l'outbox :
+   *  - ok : aucun message en attente depuis plus de 2 min et aucun abandon dans l'heure ;
+   *  - degraded : message en attente depuis plus de 2 min (envois en échec ou ralentis) ;
+   *  - error : au moins un message abandonné (8 essais) dans l'heure.
+   * Mesuré après chaque passage d'envoi : jamais écrit « ok » sans observation.
+   */
+  private lastOutboxHealthAt = 0;
+
+  async outboxHealth(force = false): Promise<"ok" | "degraded" | "error" | null> {
+    if (!force && Date.now() - this.lastOutboxHealthAt < 30_000) return null;
+    this.lastOutboxHealthAt = Date.now();
+    const { rows } = await this.deps.db.query<{ pending: string; oldest_s: number | null; failed_1h: string; sent_1h: string }>(
+      `SELECT COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+              EXTRACT(EPOCH FROM now() - MIN(created_at) FILTER (WHERE status = 'pending'))::float8 AS oldest_s,
+              COUNT(*) FILTER (WHERE status = 'failed' AND created_at > now() - interval '1 hour') AS failed_1h,
+              COUNT(*) FILTER (WHERE status = 'sent' AND sent_at > now() - interval '1 hour') AS sent_1h
+         FROM telegram_outbox`
+    );
+    const r = rows[0]!;
+    const failed = Number(r.failed_1h);
+    const oldest = r.oldest_s === null ? null : Math.round(r.oldest_s);
+    const status = failed > 0 ? "error" : oldest !== null && oldest > 120 ? "degraded" : "ok";
+    await setHealth(this.deps.db, "telegram", status, {
+      pending: Number(r.pending),
+      oldest_pending_seconds: oldest,
+      failed_last_hour: failed,
+      sent_last_hour: Number(r.sent_1h)
+    });
+    return status;
   }
 }

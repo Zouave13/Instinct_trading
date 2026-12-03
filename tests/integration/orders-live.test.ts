@@ -199,6 +199,23 @@ describe("ordres live (faux CLOB, aucun fonds réel)", () => {
       expect(t.postCalls).toBe(1);
     });
 
+    it("cancel_all : uniquement les ordres de DTrader, un par un ; un ordre passé hors DTrader n'est pas touché ; pause n'empêche pas l'annulation", async () => {
+      const ext = { order_id: "0x" + "f".repeat(64), condition_id: null, asset_id: "1111", side: "buy" as const, price: "0.30", original_size: "5", size_matched: "0", status: "live", order_type: "GTC", created_at: null, expires_at: null, signer_address: null, maker_address: null };
+      t.remote.set(ext.order_id, ext); // ordre manuel du même compte, visible chez Polymarket
+      const a = await post(orderBody(await discover(h, token)));
+      const b = await post(orderBody(await discover(h, token), { limit_price: "0.44" }));
+      expect([a.statusCode, b.statusCode]).toEqual([201, 201]);
+      const admin = await makePrincipal(h, "admin", "operator", ["read", "cancel", "admin"]);
+      expect((await h.app.inject({ method: "POST", url: "/v1/pause", headers: auth(token), payload: {} })).statusCode).toBe(200);
+      const one = await h.app.inject({ method: "POST", url: "/v1/cancel", headers: auth(token), payload: { client_order_id: a.json().order.client_order_id } });
+      expect(one.json().cancel).toBe("confirmed");
+      const r = await h.app.inject({ method: "POST", url: "/v1/admin/cancel-all", headers: auth(admin.token), payload: {} });
+      expect(r.statusCode).toBe(200);
+      expect(t.cancelCalls).not.toContain(ext.order_id);
+      expect(t.remote.get(ext.order_id)!.status).toBe("live");
+      expect(new Set(t.cancelCalls)).toEqual(new Set([a.json().order.order_id, b.json().order.order_id]));
+    });
+
     it("statut et visibilité de la session key exposés sans secret", async () => {
       const s = (await h.app.inject({ method: "GET", url: "/v1/status", headers: auth(token) })).json();
       expect(s.mode).toBe("live");

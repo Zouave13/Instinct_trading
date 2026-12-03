@@ -37,10 +37,15 @@ fi
 
 scripts/set-env.sh TELEGRAM_MODE=webhook TELEGRAM_ALLOWED_USER_IDS="$user_id" TELEGRAM_ALLOWED_CHAT_IDS="$chat_id" \
   TELEGRAM_ALERT_CHAT_ID="$chat_id" TELEGRAM_BOT_TOKEN_FILE=/run/secrets/telegram_bot_token \
-  TELEGRAM_WEBHOOK_SECRET_FILE=/run/secrets/telegram_webhook_secret --apply >/dev/null
+  TELEGRAM_WEBHOOK_SECRET_FILE=/run/secrets/telegram_webhook_secret >/dev/null
+as_svc docker compose run --rm --no-deps -T api node dist/cli/config-check.js >/dev/null
+# Ordre sans faux incident : 1) l'API sert la route du webhook, 2) le webhook est enregistré chez Telegram,
+# 3) le worker (qui contrôle le webhook) redémarre seulement ensuite.
+as_svc docker compose up -d --force-recreate api >/dev/null
 for _ in $(seq 1 30); do
   [ "$(docker inspect -f '{{.State.Health.Status}}' dtrader-api-1 2>/dev/null)" = "healthy" ] && break
   sleep 2
 done
 as_svc docker compose exec -T api node dist/cli/telegram.js set-webhook
+as_svc docker compose up -d --force-recreate worker >/dev/null
 echo "Bot actif. Envoyer /status au bot : la réponse doit arriver en quelques secondes."
