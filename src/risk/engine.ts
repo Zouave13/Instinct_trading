@@ -130,6 +130,10 @@ export function evaluateRisk(i: RiskInput): RiskResult {
   if (L.max_market_exposure !== null && mkt.gt(L.max_market_exposure)) {
     return v("limite_depassee", "max_market_exposure", "Exposition maximale par marché dépassée", { after: mkt.toFixed(), max: L.max_market_exposure });
   }
+  if (i.eventId === null && L.max_event_exposure !== null) {
+    // Fail-closed : sans événement connu, la limite par événement ne peut pas être vérifiée.
+    return v("donnees_perimees", "event_unknown", "Événement du marché inconnu : limite par événement invérifiable (relancer une recherche)", { market_id: i.marketId });
+  }
   if (i.eventId !== null) {
     const evt = (i.exposure.byEvent.get(i.eventId) ?? new D(0)).plus(cost);
     if (L.max_event_exposure !== null && evt.gt(L.max_event_exposure)) {

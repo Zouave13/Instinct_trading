@@ -239,6 +239,8 @@ export class OrderService {
     // Revérification fraîche de l'éligibilité du marché et du rattachement marché / outcome / asset.
     const market = await upstream(this.deps.market.getMarket(input.market_id));
     if (!market) throw new DTraderError("marche_introuvable", "Marché introuvable");
+    // fetchMarket (SDK 0.21) peut renvoyer events: [] : on retient l'événement connu à la découverte (recherche).
+    const eventId = market.event_id ?? disc.event_id ?? null;
     const outcome = market.outcomes[disc.outcome_index];
     if (!outcome || outcome.asset_id !== input.asset_id || outcome.asset_type !== disc.asset_type || market.protocol_version !== disc.protocol_version) {
       throw new DTraderError("asset_invalide", "Le rattachement marché / outcome / asset a changé depuis la découverte : relancer une recherche");
@@ -318,7 +320,7 @@ export class OrderService {
         config: cfg.config,
         side: input.side,
         marketId: input.market_id,
-        eventId: market.event_id,
+        eventId,
         assetId: input.asset_id,
         strategyId: input.strategy_id,
         price,
@@ -343,10 +345,10 @@ export class OrderService {
         await transition(c, this.deps.notifier, row, "rejected", "risk", { reject_code: risk.code, reject_reason: risk.message, config_version: cfg.version }, { rule: risk.rule, ...(risk.details ?? {}) });
         return { rejected: new DTraderError(risk.code, risk.message, { details: { rule: risk.rule, config_version: cfg.version, ...(risk.details ?? {}) } }) };
       }
-      await upsertAssetMeta(c, market, disc.outcome_index);
+      await upsertAssetMeta(c, { ...market, event_id: eventId }, disc.outcome_index);
       const updated = await transition(c, this.deps.notifier, row, "validated", "risk", {
         condition_id: market.condition_id,
-        event_id: market.event_id,
+        event_id: eventId,
         asset_type: disc.asset_type,
         protocol_version: disc.protocol_version,
         neg_risk: market.neg_risk,

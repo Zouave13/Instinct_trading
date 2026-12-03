@@ -62,7 +62,7 @@ export async function upsertAssetMeta(q: Queryable, m: NormalizedMarket, outcome
     `INSERT INTO asset_meta (asset_id, asset_type, protocol_version, market_id, condition_id, event_id, outcome_index, outcome_label, question, end_date, neg_risk, updated_at)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, now())
      ON CONFLICT (asset_id) DO UPDATE SET asset_type = EXCLUDED.asset_type, protocol_version = EXCLUDED.protocol_version,
-       market_id = EXCLUDED.market_id, condition_id = EXCLUDED.condition_id, event_id = EXCLUDED.event_id,
+       market_id = EXCLUDED.market_id, condition_id = EXCLUDED.condition_id, event_id = COALESCE(EXCLUDED.event_id, asset_meta.event_id),
        outcome_index = EXCLUDED.outcome_index, outcome_label = EXCLUDED.outcome_label, question = EXCLUDED.question,
        end_date = EXCLUDED.end_date, neg_risk = EXCLUDED.neg_risk, updated_at = now()`,
     [o.asset_id, o.asset_type, m.protocol_version, m.market_id, m.condition_id, m.event_id, o.index, o.label, m.question, m.end_date, m.neg_risk]
@@ -190,8 +190,18 @@ export class MarketService {
 
   async getMarket(principalId: string, marketId: string) {
     if (!/^\d{1,30}$/.test(marketId)) throw new DTraderError("requete_invalide", "market_id doit être un identifiant numérique Gamma");
-    const m = await upstream(this.market.getMarket(marketId));
-    if (!m) throw new DTraderError("marche_introuvable", "Marché introuvable", { details: { market_id: marketId } });
+    const fetched = await upstream(this.market.getMarket(marketId));
+    if (!fetched) throw new DTraderError("marche_introuvable", "Marché introuvable", { details: { market_id: marketId } });
+    // fetchMarket peut omettre l'événement (events: []) : on reprend celui déjà connu (découverte par recherche).
+    let m = fetched;
+    if (m.event_id === null) {
+      const known = await this.db.query<{ event_id: string }>(
+        `SELECT event_id FROM asset_meta WHERE market_id = $1 AND event_id IS NOT NULL
+         UNION SELECT event_id FROM discovery_assets WHERE market_id = $1 AND event_id IS NOT NULL LIMIT 1`,
+        [marketId]
+      );
+      if (known.rows[0]) m = { ...m, event_id: known.rows[0].event_id };
+    }
     const clarifications = await upstream(this.market.getClarifications(marketId)).catch(() => null);
     const disc = await recordDiscovery(this.db, { principalId, source: "market_detail", query: null, ttlSeconds: this.discoveryTtlSeconds, markets: [m] });
     return {

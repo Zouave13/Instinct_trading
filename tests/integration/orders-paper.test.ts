@@ -229,3 +229,33 @@ describe("ordres paper : idempotence, provenance, risque", () => {
     expect(b.json().error.details.idempotent_replay).toBe(true);
   });
 });
+
+describe("événement inconnu (fetchMarket sans events)", () => {
+  let h: Harness;
+  let token: string;
+  beforeEach(async () => {
+    h = await makeHarness();
+    token = (await paperSetup(h)).token;
+  });
+  afterEach(async () => h.close());
+
+  it("limite par événement active + événement inconnu -> BUY refusé (fail-closed) ; événement connu par la recherche -> repris", async () => {
+    const base = h.market.markets.get("500")!;
+    h.market.addMarket({ ...base, event_id: null });
+    // Découverte par le détail du marché uniquement : aucun événement connu.
+    const d = (await h.app.inject({ method: "GET", url: "/v1/market/500", headers: auth(token) })).json();
+    expect(d.market.event_id).toBeNull();
+    const r = await h.app.inject({ method: "POST", url: "/v1/order", headers: auth(token), payload: orderBody(d.discovery_ref) });
+    expect(r.statusCode).toBe(503);
+    expect(r.json().error.code).toBe("donnees_perimees");
+    // La recherche fournit l'événement (contexte d'événement) : il est conservé et réutilisé.
+    h.market.addMarket(base);
+    await h.app.inject({ method: "GET", url: "/v1/markets/search?query=" + encodeURIComponent(base.question!.slice(0, 6)), headers: auth(token) });
+    h.market.addMarket({ ...base, event_id: null });
+    const d2 = (await h.app.inject({ method: "GET", url: "/v1/market/500", headers: auth(token) })).json();
+    expect(d2.market.event_id).toBe("900");
+    const r2 = await h.app.inject({ method: "POST", url: "/v1/order", headers: auth(token), payload: orderBody(d2.discovery_ref) });
+    expect(r2.statusCode).toBe(201);
+    expect(r2.json().order.event_id).toBe("900");
+  });
+});

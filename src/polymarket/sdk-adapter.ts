@@ -289,7 +289,8 @@ export class SdkMarketData implements MarketDataPort {
     const out: Record<string, string | null> = {};
     if (assetIds.length === 0) return out;
     try {
-      const r = rec(await this.client.fetchMidpoints!({ assetIds }));
+      // Contrat SDK 0.21 : tableau [{ assetId }] -> Record<assetId, string>.
+      const r = rec(await this.client.fetchMidpoints!(assetIds.map((assetId) => ({ assetId }))));
       for (const id of assetIds) {
         const v = r[id];
         out[id] = str(typeof v === "object" ? rec(v).mid : v);
@@ -381,6 +382,8 @@ export class SdkTrading implements TradingPort {
     signerKind: "session_key" | "owner_eoa";
     builderCode?: string;
     logger: Logger;
+    /** Injection réservée aux tests hors ligne (aucun appel réseau). En production : fetch avec délai, sans redirection. */
+    fetchImpl?: typeof fetch;
   }): Promise<SdkTrading> {
     const raw = readFileSync(opts.keyFile, "utf8").trim();
     registerSecret(raw);
@@ -402,7 +405,7 @@ export class SdkTrading implements TradingPort {
     const client = (await createSecureClient({
       signer,
       wallet: opts.walletAddress,
-      fetch: timeoutFetch(POST_TIMEOUT_MS)
+      fetch: opts.fetchImpl ?? timeoutFetch(POST_TIMEOUT_MS)
     })) as unknown as LooseClient & { account?: AnyRec };
     const account = rec((client as AnyRec).account);
     const signerAddress = await inner.getAddress();
