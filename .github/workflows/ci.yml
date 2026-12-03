@@ -56,8 +56,11 @@ jobs:
         run: npm run openapi:check
       - name: Détection de secrets
         run: npm run secrets:check
-      - name: Vérification des scripts shell
-        run: shellcheck -S warning deploy/scripts/*.sh
+      - name: Vérification des scripts shell (syntaxe et bit exécutable dans Git)
+        run: |
+          shellcheck -S warning deploy/scripts/*.sh
+          bad="$(git ls-files -s deploy/scripts/*.sh | awk '$1 != "100755" {print $4}')"
+          if [ -n "$bad" ]; then echo "Scripts non exécutables dans Git : $bad"; exit 1; fi
       - name: Compatibilité amd64/arm64 (dépendances de production, images épinglées)
         run: npm run platforms:check -- --images
 
