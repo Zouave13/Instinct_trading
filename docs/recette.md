@@ -52,4 +52,4 @@ Ce document distingue ce qui est **implémenté**, **testé** (tests automatisé
 | --- | --- | --- |
 | 2026-12-03 | Préflight (lecture seule) | Ubuntu 24.04.5, aarch64, hel1-dc2 (FI), DNS A correct, aucun AAAA ni CAA |
 | 2026-12-03 | SSH : compte `dtradmin` (sudo), mots de passe désactivés | validé par l'utilisateur |
-| — | Connexion root désactivée | en attente du retour utilisateur |
+| 2026-12-03 | Connexion root SSH désactivée (`PermitRootLogin no`) | validé : nouvelle connexion dtradmin + sudo OK |
