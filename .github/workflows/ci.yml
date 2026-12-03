@@ -1,0 +1,80 @@
+# Intégration continue DTrader : aucune clé, aucun fonds, aucun déploiement.
+# Permissions minimales (lecture du dépôt uniquement). Les tests utilisent une base PostgreSQL jetable
+# et des adaptateurs Polymarket simulés : aucun appel réseau vers Polymarket ou Telegram.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint, types, tests, build, OpenAPI, secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16.16-alpine
+        env:
+          POSTGRES_USER: dtrader
+          # Base jetable du job CI, inaccessible hors du runner (valeur non secrète).
+          POSTGRES_PASSWORD: dtrader_test
+          POSTGRES_DB: dtrader_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U dtrader -d dtrader_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://dtrader:dtrader_test@127.0.0.1:5432/dtrader_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Installation reproductible
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Tests (fixtures, aucun fonds réel)
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Validation OpenAPI et cohérence avec les routes
+        run: npm run openapi:check
+      - name: Détection de secrets
+        run: npm run secrets:check
+      - name: Vérification des scripts shell
+        run: shellcheck -S warning deploy/scripts/*.sh
+
+  image:
+    name: Build de l'image Docker (sans publication)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: checks
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build --pull -t dtrader:ci .
+      - name: Validation Compose
+        working-directory: deploy
+        run: |
+          cp .env.example .env
+          mkdir -p secrets
+          for f in db_password database_url telegram_bot_token telegram_webhook_secret callback_secret polymarket_signer_key; do : > "secrets/$f"; done
+          docker compose config --quiet
+          docker compose --profile caddy config --quiet
