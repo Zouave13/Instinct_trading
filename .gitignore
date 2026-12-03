@@ -12,3 +12,7 @@ secrets/
 *.key
 backups/
 .DS_Store
+
+# État local des déploiements (serveur)
+deploy/.deploy-history
+deploy/.deploy-state

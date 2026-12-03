@@ -91,4 +91,9 @@ step "7/7 Résumé"
 as_svc docker compose ps --format '{{.Service}} : {{.Status}}'
 as_svc docker compose exec -T api node dist/cli/config-check.js || true
 echo "Commit déployé : $commit | URL : https://$domain | mode initial : read_only (inchangé si déjà configuré)"
-[ "$https_ok" = "1" ] || exit 1
+# Succès complet seulement si TOUS les critères obligatoires passent (jamais de succès partiel annoncé).
+if [ "$https_ok" != "1" ] || [ "${ping_code:-}" != "401" ] || [ "${worker_code:-}" != "200" ]; then
+  echo "INSTALLATION INCOMPLÈTE : HTTPS=${https_ok} ping_sans_jeton=${ping_code:-n/a} (401 attendu) worker=${worker_code:-n/a} (200 attendu)" >&2
+  exit 1
+fi
+echo "Installation complète : tous les critères obligatoires sont satisfaits."
