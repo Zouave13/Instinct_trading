@@ -181,6 +181,7 @@ Un seul worker actif à la fois : un verrou PostgreSQL empêche un second worker
 
 | Message (journaux) | Cause | Correction |
 | --- | --- | --- |
+| `ConfigError: Fichier secret introuvable pour …` pendant la **migration** | version antérieure au correctif du 2026-12-03 : `migrate` lisait toute la configuration | déployer une version corrigée ; `migrate` ne lit plus que la base |
 | `schéma de base non à jour` / `Migrations en attente` | nouvelle version sans migration | `dtr docker compose --profile tools run --rm migrate` puis `dtr docker compose up -d` |
 | `Configuration invalide: …` | variable `.env` invalide (le message donne le nom, jamais la valeur) | corriger `deploy/.env` |
 | `EACCES … /run/secrets/…` | fichier secret qui n'appartient plus à l'uid 10001 (par exemple après un `chown -R`) | `sudo chown 10001:10001 /opt/dtrader/Instinct_trading/deploy/secrets/*` |

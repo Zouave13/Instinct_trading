@@ -1,4 +1,4 @@
-import { loadConfig } from "../config/config.js";
+import { loadDatabaseConfig } from "../config/config.js";
 import { createPool } from "../persistence/db.js";
 import { audit, createPrincipal, revokePrincipal, rotatePrincipalToken, SCOPES } from "../security/principals.js";
 import type { Scope } from "../security/principals.js";
@@ -13,7 +13,8 @@ import type { Scope } from "../security/principals.js";
  * Rediriger la sortie vers un fichier protégé (umask 077) plutôt que l'afficher à l'écran si possible.
  */
 const [cmd, name, kind, scopesArg] = process.argv.slice(2);
-const config = loadConfig();
+// Seule la base est nécessaire : aucun secret applicatif (Telegram, Polymarket, callbacks) n'est lu.
+const config = loadDatabaseConfig();
 const db = createPool(config.DATABASE_URL, 1);
 try {
   if (cmd === "create") {

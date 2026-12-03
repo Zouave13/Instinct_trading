@@ -1,11 +1,14 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig } from "../config/config.js";
+import { loadDatabaseConfig } from "../config/config.js";
 import { createPool } from "../persistence/db.js";
 import { runMigrations } from "../persistence/migrate.js";
 
-/** Migrations contrôlées : exécutées explicitement (jamais au démarrage implicite de l'API). */
-const config = loadConfig();
+/**
+ * Migrations contrôlées : exécutées explicitement (jamais au démarrage implicite de l'API).
+ * Seule la configuration de la base est lue : le conteneur « migrate » ne monte que database_url.
+ */
+const config = loadDatabaseConfig();
 const db = createPool(config.DATABASE_URL, 1);
 const dir = process.env.MIGRATIONS_DIR ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../migrations");
 try {

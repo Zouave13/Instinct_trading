@@ -59,3 +59,5 @@ Ce document distingue ce qui est **implémenté**, **testé** (tests automatisé
 | 2026-12-03 | Connexion root SSH désactivée (`PermitRootLogin no`) | validé : nouvelle connexion dtradmin + sudo OK |
 | 2026-12-03 | Déploiement du commit 8bbf5d0 (install.sh) | HTTPS Let's Encrypt valide ; `/v1/ping` sans jeton : 401 ; `/health/worker` : 200 ; api, postgres et worker sains, caddy démarré ; read_only |
 | 2026-12-03 | Telegram réel | IDs confirmés sur un message réel (8756361545) ; webhook actif ; réponses reçues ; alerte transitoire à l'activation (corrigée dans la version suivante) |
+| 2026-12-03 | Mise à jour vers b677e5f | **échec à la migration** (`ConfigError` : secret Telegram non monté dans le conteneur `migrate`) ; image construite mais pile restée sur 8bbf5d0 ; **b677e5f non déployé** |
+| 2026-12-03 | Correctif (migrate/principal : base seule ; outil Telegram : ses secrets seuls) | test Compose réel ajouté à la CI : reproduit l'échec sur b677e5f, réussit avec le correctif |

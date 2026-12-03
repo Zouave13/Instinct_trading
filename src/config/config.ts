@@ -128,13 +128,59 @@ export function readSecretFile(filePath: string, label: string): string {
   return value;
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+/** Copie de l'environnement où une variable vide (« NOM= » dans .env) est traitée comme absente. */
+function withoutEmpty(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const source = { ...env };
-  // Une variable vide (« NOM= » dans un fichier .env) est traitée comme absente.
   for (const k of Object.keys(source)) if (source[k] === "") delete source[k];
+  return source;
+}
+
+/** Idem, avec l'URL de la base résolue depuis DATABASE_URL_FILE si nécessaire. */
+function normalizedSource(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const source = withoutEmpty(env);
   if (!source.DATABASE_URL && source.DATABASE_URL_FILE) {
     source.DATABASE_URL = readSecretFile(source.DATABASE_URL_FILE, "DATABASE_URL_FILE");
   }
+  return source;
+}
+
+const DatabaseEnvSchema = z.object({
+  DATABASE_URL: z.string().min(1),
+  LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace"]).default("info")
+});
+export type DatabaseConfig = z.infer<typeof DatabaseEnvSchema>;
+
+/**
+ * Configuration MINIMALE des outils qui n'utilisent que la base (migrations, principals) : aucun autre secret
+ * n'est lu. Une mise à jour reste ainsi possible quels que soient les secrets applicatifs déclarés dans .env
+ * (Telegram, Polymarket, callbacks), y compris dans un conteneur où ils ne sont pas montés.
+ */
+export function loadDatabaseConfig(env: NodeJS.ProcessEnv = process.env): DatabaseConfig {
+  const parsed = DatabaseEnvSchema.safeParse(normalizedSource(env));
+  if (!parsed.success) {
+    throw new ConfigError(`Configuration invalide: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
+  }
+  return parsed.data;
+}
+
+const WEBHOOK_SECRET_RE = /^[A-Za-z0-9_-]{32,256}$/;
+
+/** Configuration de l'outil Telegram : token, secret du webhook (facultatif) et URL publique, rien d'autre. */
+export function loadTelegramCliConfig(env: NodeJS.ProcessEnv = process.env): { token: string; webhookSecret: string | null; publicBaseUrl: string | null } {
+  const source = withoutEmpty(env);
+  if (!source.TELEGRAM_BOT_TOKEN_FILE) throw new ConfigError("TELEGRAM_BOT_TOKEN_FILE non configuré");
+  const token = readSecretFile(source.TELEGRAM_BOT_TOKEN_FILE, "TELEGRAM_BOT_TOKEN_FILE");
+  const webhookSecret = source.TELEGRAM_WEBHOOK_SECRET_FILE ? readSecretFile(source.TELEGRAM_WEBHOOK_SECRET_FILE, "TELEGRAM_WEBHOOK_SECRET_FILE") : null;
+  if (webhookSecret !== null && (!WEBHOOK_SECRET_RE.test(webhookSecret) || webhookSecret === token)) {
+    throw new ConfigError("Secret webhook Telegram invalide (32-256 caractères A-Z a-z 0-9 _ -, distinct du token)");
+  }
+  const url = source.PUBLIC_BASE_URL ?? null;
+  if (url !== null && !z.url().safeParse(url).success) throw new ConfigError("PUBLIC_BASE_URL invalide");
+  return { token, webhookSecret, publicBaseUrl: url };
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const source = normalizedSource(env);
   const parsed = EnvSchema.safeParse(source);
   if (!parsed.success) {
     // Messages sans valeurs : seuls les noms de variables et la nature de l'erreur.
@@ -146,7 +192,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const telegramWebhookSecret = e.TELEGRAM_WEBHOOK_SECRET_FILE
     ? readSecretFile(e.TELEGRAM_WEBHOOK_SECRET_FILE, "TELEGRAM_WEBHOOK_SECRET_FILE")
     : null;
-  if (telegramWebhookSecret !== null && !/^[A-Za-z0-9_-]{32,256}$/.test(telegramWebhookSecret)) {
+  if (telegramWebhookSecret !== null && !WEBHOOK_SECRET_RE.test(telegramWebhookSecret)) {
     throw new ConfigError("Secret webhook Telegram invalide (32-256 caractères A-Z a-z 0-9 _ -)");
   }
   if (telegramWebhookSecret !== null && telegramBotToken !== null && telegramWebhookSecret === telegramBotToken) {

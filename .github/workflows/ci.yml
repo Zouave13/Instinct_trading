@@ -75,6 +75,8 @@ jobs:
           persist-credentials: false
       - name: Build
         run: docker build --pull -t dtrader:ci .
+      - name: Pile Compose réelle (Telegram activé, migration avec database_url seul, santé, 401, mise à jour)
+        run: sudo CI=true DTRADER_IMAGE_TAG=ci deploy/scripts/ci-compose-test.sh
       - name: Validation Compose
         working-directory: deploy
         run: |

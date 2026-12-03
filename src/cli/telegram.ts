@@ -1,4 +1,4 @@
-import { loadConfig } from "../config/config.js";
+import { loadTelegramCliConfig } from "../config/config.js";
 import { GrammyTelegramClient } from "../telegram/client.js";
 import { TELEGRAM_WEBHOOK_PATH } from "../api/routes/telegram-webhook.js";
 import { BOT_COMMANDS } from "../telegram/commands.js";
@@ -11,22 +11,24 @@ import { BOT_COMMANDS } from "../telegram/commands.js";
  *   telegram info | delete-webhook
  */
 const cmd = process.argv[2];
-const config = loadConfig();
-const token = config.secrets.telegramBotToken;
-if (!token) {
-  console.error("TELEGRAM_BOT_TOKEN_FILE non configuré");
+let tg: ReturnType<typeof loadTelegramCliConfig>;
+try {
+  // Seuls le token, le secret du webhook et l'URL publique sont lus (pas les secrets Polymarket ni callbacks).
+  tg = loadTelegramCliConfig();
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
 }
-const client = new GrammyTelegramClient(token);
+const client = new GrammyTelegramClient(tg.token);
 try {
   if (cmd === "info") {
     const i = await client.getWebhookInfo();
     console.log(JSON.stringify({ url: i.url, pending_update_count: i.pending_update_count, last_error_date: i.last_error_date ?? null, last_error_message: i.last_error_message ?? null }, null, 2));
   } else if (cmd === "set-webhook") {
-    if (!config.PUBLIC_BASE_URL || !config.secrets.telegramWebhookSecret) throw new Error("PUBLIC_BASE_URL et TELEGRAM_WEBHOOK_SECRET_FILE requis");
-    const url = new URL(TELEGRAM_WEBHOOK_PATH, config.PUBLIC_BASE_URL).toString();
+    if (!tg.publicBaseUrl || !tg.webhookSecret) throw new Error("PUBLIC_BASE_URL et TELEGRAM_WEBHOOK_SECRET_FILE requis");
+    const url = new URL(TELEGRAM_WEBHOOK_PATH, tg.publicBaseUrl).toString();
     if (!url.startsWith("https://")) throw new Error("Le webhook doit être en HTTPS");
-    await client.setWebhook(url, config.secrets.telegramWebhookSecret);
+    await client.setWebhook(url, tg.webhookSecret);
     await client.setMyCommands(BOT_COMMANDS);
     const i = await client.getWebhookInfo();
     console.log(JSON.stringify({ webhook: i.url, url_conforme: i.url === url, secret_token: "configuré (non affiché)", commandes: BOT_COMMANDS.length, pending_update_count: i.pending_update_count, last_error_message: i.last_error_message ?? null }));
