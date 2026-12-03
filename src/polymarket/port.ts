@@ -1,0 +1,99 @@
+import type {
+  Clarification,
+  GeoblockResult,
+  NormalizedMarket,
+  OrderBookSnapshot,
+  ProtocolVersion,
+  ResolutionInfo,
+  UpstreamOrder,
+  UpstreamPosition,
+  UpstreamTrade
+} from "./types.js";
+
+/** Lecture publique (aucun credential). Implémentée par le SDK officiel ou un faux en test. */
+export interface MarketDataPort {
+  searchMarkets(query: string, opts: { limit: number; includeClosed: boolean }): Promise<NormalizedMarket[]>;
+  getMarket(marketId: string): Promise<NormalizedMarket | null>;
+  getClarifications(marketId: string): Promise<Clarification[]>;
+  getResolution(conditionId: string): Promise<ResolutionInfo | null>;
+  /** null si aucun carnet n'existe pour cet asset (404 upstream). */
+  getOrderBook(assetId: string): Promise<OrderBookSnapshot | null>;
+  getLastTradePrice(assetId: string): Promise<{ price: string; side: "buy" | "sell" } | null>;
+  getMidpoints(assetIds: string[]): Promise<Record<string, string | null>>;
+  getPositions(wallet: string): Promise<UpstreamPosition[]>;
+  checkGeoblock(): Promise<GeoblockResult>;
+}
+
+export type PreparedOrder = {
+  /** Ordre signé sérialisable (JSON) : ne contient aucune clé privée. */
+  signedOrder: Record<string, unknown>;
+  /** Hash EIP-712 calculé localement à partir des données signées (identifiant d'ordre attendu). */
+  orderHash: string;
+};
+
+export type PostOrderOutcome =
+  | {
+      kind: "accepted";
+      orderId: string;
+      status: "live" | "matched" | "delayed" | "unmatched" | string;
+      makingAmount: string | null;
+      takingAmount: string | null;
+      tradeIds: string[];
+    }
+  | { kind: "rejected"; code: string; message: string; retryAfterSeconds?: number };
+
+/** Soumission dont l'issue est inconnue (timeout, coupure réseau, 5xx ambigu, réponse illisible). */
+export class UncertainSubmissionError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "UncertainSubmissionError";
+  }
+}
+
+export class UpstreamUnavailableError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "UpstreamUnavailableError";
+  }
+}
+
+export type CancelOutcome = { canceled: string[]; notCanceled: Record<string, string> };
+
+export type BalanceAllowance = {
+  /** Montant en unités de base (6 décimales pour pUSD et les positions). */
+  balanceBase: string;
+  /** Allowances en unités de base, indexées par adresse du spender. */
+  allowances: Record<string, string>;
+};
+
+/** Accès authentifié au compte (live uniquement). */
+export interface TradingPort {
+  readonly walletAddress: string;
+  readonly signerAddress: string;
+  readonly walletType: string;
+  readonly signerKind: "session_key" | "owner_eoa";
+  getCollateralBalance(): Promise<BalanceAllowance>;
+  getConditionalBalance(assetId: string, version: ProtocolVersion): Promise<BalanceAllowance>;
+  /** Ordres ouverts de tout le wallet (tous signers) — visible par une session key. */
+  listWalletOpenOrders(): Promise<UpstreamOrder[]>;
+  /** null si l'ordre est inconnu (404). Une session key ne voit que ses propres ordres. */
+  getOrder(orderId: string): Promise<UpstreamOrder | null>;
+  /** Trades associés aux ordres de CE signer (limite documentée des session keys). */
+  listAccountTrades(sinceEpochSeconds: number | null): Promise<UpstreamTrade[]>;
+  prepareLimitOrder(input: {
+    assetId: string;
+    side: "buy" | "sell";
+    price: string;
+    size: string;
+    expirationEpochSeconds: number | null;
+    postOnly: boolean;
+  }): Promise<PreparedOrder>;
+  /** Ne réessaie jamais. Lève UncertainSubmissionError si l'issue est inconnue. */
+  postOrder(prepared: PreparedOrder): Promise<PostOrderOutcome>;
+  cancelOrder(orderId: string): Promise<CancelOutcome>;
+  /** Annule les ordres associés aux credentials de ce signer (pas ceux des autres signers). */
+  cancelAll(): Promise<CancelOutcome>;
+  fetchClosedOnlyMode(): Promise<boolean>;
+  /** Contrôles d'éligibilité exposés par l'API pour ce compte, si disponibles. */
+  describeVisibility(): { orders: string; trades: string; notifications: string };
+}

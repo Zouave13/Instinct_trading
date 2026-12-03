@@ -1,0 +1,299 @@
+import { D, fromBaseUnits } from "../domain/decimal.js";
+import { DTraderError } from "../domain/errors.js";
+import type { Db } from "../persistence/db.js";
+import { getSystemState } from "../persistence/system-state.js";
+import type { MarketDataPort, TradingPort } from "../polymarket/port.js";
+import { UpstreamUnavailableError } from "../polymarket/port.js";
+import { ledgerPositions, paperCash, presentOrder } from "./ledger.js";
+import type { OrderRow } from "./ledger.js";
+
+export type AccountSelector = "paper" | "live" | undefined;
+
+type Cursor = { t: string; id: string };
+export function encodeCursor(c: Cursor): string {
+  return Buffer.from(JSON.stringify(c)).toString("base64url");
+}
+export function decodeCursor(s: string | undefined): Cursor | null {
+  if (!s) return null;
+  try {
+    const v = JSON.parse(Buffer.from(s, "base64url").toString("utf8")) as Cursor;
+    if (typeof v.t !== "string" || typeof v.id !== "string" || Number.isNaN(Date.parse(v.t))) throw new Error("x");
+    return v;
+  } catch {
+    throw new DTraderError("requete_invalide", "Curseur de pagination invalide");
+  }
+}
+
+/** Lecture du compte : jamais de valeur inventée (null + raison si indisponible), données paper étiquetées. */
+export class AccountService {
+  constructor(
+    private readonly db: Db,
+    private readonly market: MarketDataPort,
+    private readonly trading: TradingPort | null
+  ) {}
+
+  async resolveAccount(sel: AccountSelector): Promise<{ kind: "paper" | "live"; id: string | null }> {
+    if (sel === "paper") return { kind: "paper", id: "paper:default" };
+    if (sel === "live") return { kind: "live", id: this.trading ? `live:${this.trading.walletAddress.toLowerCase()}` : null };
+    const sys = await getSystemState(this.db);
+    if (sys.mode === "paper") return { kind: "paper", id: "paper:default" };
+    return { kind: "live", id: this.trading ? `live:${this.trading.walletAddress.toLowerCase()}` : null };
+  }
+
+  private async reserved(accountId: string) {
+    const { rows } = await this.db.query<{ cash: string; n: string }>(
+      `SELECT COALESCE(SUM(reserved_cash), 0) AS cash, COUNT(*) AS n FROM orders
+        WHERE account_id = $1 AND state IN ('validated','submitting','unknown','open','partially_filled')`,
+      [accountId]
+    );
+    return { cash: new D(rows[0]!.cash), activeOrders: Number(rows[0]!.n) };
+  }
+
+  async balance(sel: AccountSelector) {
+    const acc = await this.resolveAccount(sel);
+    const now = new Date().toISOString();
+    if (acc.kind === "paper") {
+      const cash = await paperCash(this.db, acc.id!);
+      const r = await this.reserved(acc.id!);
+      return {
+        account_id: acc.id,
+        account_kind: "paper",
+        simulated: true,
+        currency: "pUSD (fictif)",
+        collateral: cash.toFixed(),
+        reserved_by_open_orders: r.cash.toFixed(),
+        available: cash.minus(r.cash).toFixed(),
+        allowances: null,
+        source: "paper_ledger",
+        as_of: now,
+        stale: false,
+        status: "ok"
+      };
+    }
+    if (!this.trading || !acc.id) {
+      return {
+        account_id: null,
+        account_kind: "live",
+        simulated: false,
+        currency: "pUSD",
+        collateral: null,
+        reserved_by_open_orders: null,
+        available: null,
+        allowances: null,
+        source: null,
+        as_of: null,
+        stale: true,
+        status: "unavailable",
+        reason: "wallet_non_configure"
+      };
+    }
+    const r = await this.reserved(acc.id);
+    try {
+      const b = await this.trading.getCollateralBalance();
+      const collateral = fromBaseUnits(b.balanceBase, 6);
+      const allowances: Record<string, string> = {};
+      for (const [k, v] of Object.entries(b.allowances)) allowances[k] = /^\d+$/.test(v) ? fromBaseUnits(v, 6) : v;
+      await this.db.query(`INSERT INTO accounts (id, mode, wallet_address) VALUES ($1, 'live', $2) ON CONFLICT DO NOTHING`, [acc.id, this.trading.walletAddress]);
+      await this.db.query(`INSERT INTO balance_snapshots (account_id, as_of, collateral_base, allowances, source) VALUES ($1, now(), $2, $3, 'clob_balance_allowance')`, [
+        acc.id,
+        b.balanceBase,
+        JSON.stringify(b.allowances)
+      ]);
+      return {
+        account_id: acc.id,
+        account_kind: "live",
+        simulated: false,
+        currency: "pUSD",
+        collateral,
+        reserved_by_open_orders: r.cash.toFixed(),
+        available: new D(collateral).minus(r.cash).toFixed(),
+        allowances,
+        source: "polymarket_clob_balance_allowance",
+        as_of: now,
+        stale: false,
+        status: "ok"
+      };
+    } catch (err) {
+      if (!(err instanceof UpstreamUnavailableError)) throw err;
+      const { rows } = await this.db.query<{ as_of: Date; collateral_base: string }>(
+        "SELECT as_of, collateral_base FROM balance_snapshots WHERE account_id = $1 ORDER BY as_of DESC LIMIT 1",
+        [acc.id]
+      );
+      const s = rows[0];
+      if (!s) throw new DTraderError("upstream_indisponible", "Solde Polymarket indisponible et aucun instantané");
+      return {
+        account_id: acc.id,
+        account_kind: "live",
+        simulated: false,
+        currency: "pUSD",
+        collateral: fromBaseUnits(s.collateral_base, 6),
+        reserved_by_open_orders: r.cash.toFixed(),
+        available: null,
+        allowances: null,
+        source: "snapshot",
+        as_of: s.as_of.toISOString(),
+        stale: true,
+        status: "degraded"
+      };
+    }
+  }
+
+  async positions(sel: AccountSelector) {
+    const acc = await this.resolveAccount(sel);
+    const now = new Date().toISOString();
+    if (acc.kind === "paper") {
+      const pos = await ledgerPositions(this.db, acc.id!);
+      let mids: Record<string, string | null> = {};
+      let marksAvailable = true;
+      try {
+        mids = await this.market.getMidpoints(pos.map((p) => p.asset_id));
+      } catch {
+        marksAvailable = false;
+      }
+      const meta = await this.meta(pos.map((p) => p.asset_id));
+      return {
+        account_id: acc.id,
+        account_kind: "paper",
+        simulated: true,
+        source: "paper_ledger",
+        marks_source: marksAvailable ? "polymarket_clob_midpoint" : null,
+        as_of: now,
+        stale: false,
+        positions: pos.map((p) => {
+          const mark = mids[p.asset_id] ?? null;
+          const m = meta.get(p.asset_id);
+          return {
+            asset_id: p.asset_id,
+            asset_type: m?.asset_type ?? null,
+            market_id: p.market_id,
+            event_id: p.event_id,
+            outcome_label: m?.outcome_label ?? null,
+            question: m?.question ?? null,
+            size: p.size.toFixed(),
+            average_price: p.avg_price ? p.avg_price.toDecimalPlaces(6).toFixed() : null,
+            cost_basis: p.cost_basis.toDecimalPlaces(6).toFixed(),
+            mark_price: mark,
+            mark_value: mark ? p.size.mul(mark).toDecimalPlaces(6).toFixed() : null,
+            unrealized_pnl: mark ? p.size.mul(mark).minus(p.cost_basis).toDecimalPlaces(6).toFixed() : null
+          };
+        })
+      };
+    }
+    if (!this.trading || !acc.id) {
+      return { account_id: null, account_kind: "live", simulated: false, source: null, as_of: null, stale: true, status: "unavailable", reason: "wallet_non_configure", positions: [] };
+    }
+    try {
+      const list = await this.market.getPositions(this.trading.walletAddress);
+      const meta = await this.meta(list.map((p) => p.asset_id));
+      return {
+        account_id: acc.id,
+        account_kind: "live",
+        simulated: false,
+        source: "polymarket_data_api",
+        as_of: now,
+        stale: false,
+        status: "ok",
+        note: "Le Data API peut avoir quelques secondes de retard sur le CLOB.",
+        positions: list.map((p) => {
+          const m = meta.get(p.asset_id);
+          return { ...p, asset_type: m?.asset_type ?? null, market_id: m?.market_id ?? null, event_id: m?.event_id ?? null };
+        })
+      };
+    } catch (err) {
+      if (err instanceof UpstreamUnavailableError) throw new DTraderError("upstream_indisponible", "Positions Polymarket indisponibles");
+      throw err;
+    }
+  }
+
+  private async meta(assetIds: string[]) {
+    const out = new Map<string, { asset_type: string; market_id: string; event_id: string | null; outcome_label: string | null; question: string | null }>();
+    if (assetIds.length === 0) return out;
+    const { rows } = await this.db.query<{ asset_id: string; asset_type: string; market_id: string; event_id: string | null; outcome_label: string | null; question: string | null }>(
+      "SELECT asset_id, asset_type, market_id, event_id, outcome_label, question FROM asset_meta WHERE asset_id = ANY($1)",
+      [assetIds]
+    );
+    for (const r of rows) out.set(r.asset_id, r);
+    return out;
+  }
+
+  async listOrders(sel: AccountSelector, opts: { state?: string | undefined; cursor?: string | undefined; limit: number }) {
+    const acc = await this.resolveAccount(sel);
+    if (!acc.id) return { account_id: null, orders: [], next_cursor: null };
+    const cur = decodeCursor(opts.cursor);
+    const params: unknown[] = [acc.id];
+    let where = "account_id = $1";
+    if (opts.state === "active") where += " AND state IN ('received','validated','submitting','unknown','open','partially_filled')";
+    else if (opts.state) {
+      params.push(opts.state);
+      where += ` AND state = $${params.length}`;
+    }
+    if (cur) {
+      params.push(cur.t, cur.id);
+      where += ` AND (created_at, id) < ($${params.length - 1}::timestamptz, $${params.length}::uuid)`;
+    }
+    params.push(opts.limit + 1);
+    const { rows } = await this.db.query<OrderRow>(`SELECT * FROM orders WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT $${params.length}`, params);
+    const page = rows.slice(0, opts.limit);
+    const last = page[page.length - 1];
+    return {
+      account_id: acc.id,
+      simulated: acc.kind === "paper",
+      source: "dtrader_journal",
+      as_of: new Date().toISOString(),
+      orders: page.map(presentOrder),
+      next_cursor: rows.length > opts.limit && last ? encodeCursor({ t: last.created_at.toISOString(), id: last.id }) : null
+    };
+  }
+
+  async listFills(sel: AccountSelector, opts: { cursor?: string | undefined; limit: number }) {
+    const acc = await this.resolveAccount(sel);
+    if (!acc.id) return { account_id: null, fills: [], next_cursor: null };
+    const cur = decodeCursor(opts.cursor);
+    const params: unknown[] = [acc.id];
+    let where = "f.account_id = $1";
+    if (cur) {
+      params.push(cur.t, cur.id);
+      where += ` AND (f.matched_at, f.id) < ($${params.length - 1}::timestamptz, $${params.length}::bigint)`;
+    }
+    params.push(opts.limit + 1);
+    const { rows } = await this.db.query<{
+      id: string; fill_id: string; order_id: string; order_uuid: string | null; client_order_id: string | null; market_id: string | null; asset_id: string;
+      side: string; price: string; quantity: string; fee: string | null; liquidity_role: string | null; settlement_status: string; tx_hash: string | null;
+      matched_at: Date; source: string; asset_type: string | null;
+    }>(
+      `SELECT f.id, f.fill_id, f.order_id, f.order_uuid, o.client_order_id, f.market_id, f.asset_id, f.side, f.price, f.quantity, f.fee,
+              f.liquidity_role, f.settlement_status, f.tx_hash, f.matched_at, f.source, o.asset_type
+         FROM fills f LEFT JOIN orders o ON o.id = f.order_uuid
+        WHERE ${where} ORDER BY f.matched_at DESC, f.id DESC LIMIT $${params.length}`,
+      params
+    );
+    const page = rows.slice(0, opts.limit);
+    const last = page[page.length - 1];
+    return {
+      account_id: acc.id,
+      simulated: acc.kind === "paper",
+      source: "dtrader_journal",
+      as_of: new Date().toISOString(),
+      fills: page.map((f) => ({
+        fill_id: f.fill_id,
+        order_id: f.order_id,
+        order_uuid: f.order_uuid,
+        client_order_id: f.client_order_id,
+        market_id: f.market_id,
+        asset_id: f.asset_id,
+        asset_type: f.asset_type,
+        side: f.side,
+        price: new D(f.price).toFixed(),
+        quantity: new D(f.quantity).toFixed(),
+        fee: f.fee === null ? null : new D(f.fee).toFixed(),
+        liquidity_role: f.liquidity_role,
+        settlement_status: f.settlement_status,
+        simulated: f.settlement_status === "simulated",
+        tx_hash: f.tx_hash,
+        matched_at: f.matched_at.toISOString(),
+        source: f.source
+      })),
+      next_cursor: rows.length > opts.limit && last ? encodeCursor({ t: last.matched_at.toISOString(), id: last.id }) : null
+    };
+  }
+}

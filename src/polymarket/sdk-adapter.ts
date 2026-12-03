@@ -1,0 +1,604 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { readFileSync } from "node:fs";
+import {
+  AssetType,
+  createPublicClient,
+  createSecureClient,
+  OrderSide,
+  RateLimitError,
+  RequestRejectedError,
+  SigningError,
+  UserInputError
+} from "@polymarket/client";
+import { fetchBalanceAllowance } from "@polymarket/client/actions";
+import { privateKey } from "@polymarket/client/viem";
+import { hashTypedData } from "viem";
+import type { Logger } from "../observability/logger.js";
+import { registerSecret } from "../security/redact.js";
+import { normalizeMarket, normSide, rec, str, bool, num } from "./normalize.js";
+import type {
+  BalanceAllowance,
+  CancelOutcome,
+  MarketDataPort,
+  PostOrderOutcome,
+  PreparedOrder,
+  TradingPort
+} from "./port.js";
+import { UncertainSubmissionError, UpstreamUnavailableError } from "./port.js";
+import type {
+  Clarification,
+  GeoblockResult,
+  NormalizedMarket,
+  OrderBookSnapshot,
+  ProtocolVersion,
+  ResolutionInfo,
+  UpstreamOrder,
+  UpstreamPosition,
+  UpstreamTrade
+} from "./types.js";
+
+/**
+ * Adaptateur vers le SDK officiel unifié @polymarket/client (version épinglée dans package.json).
+ * Toute la traduction SDK -> types DTrader est faite ici ; le reste du code ne dépend pas du SDK.
+ */
+
+const READ_TIMEOUT_MS = 10_000;
+const POST_TIMEOUT_MS = 15_000;
+const GEOBLOCK_URL = "https://polymarket.com/api/geoblock";
+
+type AnyRec = Record<string, unknown>;
+// Le SDK expose des types très précis (types « tagués ») ; l'adaptateur manipule des objets génériques.
+type LooseClient = Record<string, (...args: unknown[]) => unknown>;
+
+function timeoutFetch(defaultTimeoutMs: number): typeof fetch {
+  return async (input, init) => {
+    const signals: AbortSignal[] = [AbortSignal.timeout(defaultTimeoutMs)];
+    if (init?.signal) signals.push(init.signal);
+    return fetch(input, { ...init, signal: AbortSignal.any(signals), redirect: "error" });
+  };
+}
+
+function isNotFound(err: unknown): boolean {
+  return err instanceof RequestRejectedError && err.status === 404;
+}
+
+function wrapRead(err: unknown, what: string): never {
+  if (err instanceof UserInputError) throw err;
+  throw new UpstreamUnavailableError(`Lecture Polymarket impossible (${what})`, { cause: err });
+}
+
+async function firstPageItems<T>(paginated: unknown): Promise<T[]> {
+  const p = paginated as { firstPage(): Promise<{ items: T[] }> };
+  const page = await p.firstPage();
+  return Array.isArray(page.items) ? page.items : [];
+}
+
+function sortBook(levels: unknown, desc: boolean): { price: string; size: string }[] {
+  const arr = Array.isArray(levels) ? levels.map(rec) : [];
+  const out = arr
+    .map((l) => ({ price: str(l.price), size: str(l.size) }))
+    .filter((l): l is { price: string; size: string } => l.price !== null && l.size !== null);
+  // Tri numérique exact sur décimaux (même nombre de décimales non garanti -> comparaison via Number suffit
+  // pour des prix bornés [0,1] avec au plus 4 décimales).
+  out.sort((a, b) => (desc ? Number(b.price) - Number(a.price) : Number(a.price) - Number(b.price)));
+  return out;
+}
+
+export function normalizeOrderBook(raw: unknown, requestedAssetId: string): OrderBookSnapshot {
+  const b = rec(raw);
+  const ts = b.timestamp;
+  return {
+    asset_id: str(b.assetId) ?? requestedAssetId,
+    condition_id: str(b.conditionId),
+    bids: sortBook(b.bids, true),
+    asks: sortBook(b.asks, false),
+    tick_size: str(b.tickSize),
+    min_order_size: str(b.minOrderSize),
+    neg_risk: bool(b.negRisk),
+    last_trade_price: str(b.lastTradePrice),
+    upstream_timestamp_ms: typeof ts === "number" ? ts : typeof ts === "string" && /^\d+$/.test(ts) ? Number(ts) : null,
+    fetched_at: new Date().toISOString(),
+    hash: str(b.hash)
+  };
+}
+
+export function normalizePosition(raw: unknown): UpstreamPosition | null {
+  const p = rec(raw);
+  const assetId = str(p.assetId) ?? str(p.tokenId);
+  const size = str(p.currentSize) ?? str(p.size);
+  if (!assetId || !size) return null;
+  return {
+    asset_id: assetId,
+    condition_id: str(p.conditionId),
+    size,
+    avg_price: str(p.avgPrice),
+    current_price: str(p.currentPrice),
+    current_value: str(p.currentValue),
+    entry_cost: str(p.entryCostUsdc) ?? str(p.totalCostUsdc),
+    entry_fees: str(p.entryFeesUsdc),
+    unrealized_pnl: str(p.unrealizedPnl),
+    realized_pnl: str(p.realizedPnl),
+    status: str(p.status),
+    redeemable: bool(p.redeemable),
+    mergeable: bool(p.mergeable),
+    neg_risk: bool(p.negativeRisk),
+    title: str(p.title),
+    slug: str(p.slug),
+    event_slug: str(p.eventSlug),
+    outcome: str(p.outcome),
+    outcome_index: num(p.outcomeIndex),
+    end_date: str(p.endDate)
+  };
+}
+
+export function normalizeUpstreamOrder(raw: unknown): UpstreamOrder {
+  const o = rec(raw);
+  return {
+    order_id: str(o.id) ?? "",
+    condition_id: str(o.conditionId),
+    asset_id: str(o.assetId) ?? str(o.tokenId) ?? "",
+    side: normSide(o.side),
+    price: str(o.price) ?? "0",
+    original_size: str(o.originalSize) ?? "0",
+    size_matched: str(o.sizeMatched) ?? "0",
+    status: (str(o.status) ?? "unknown").toLowerCase(),
+    order_type: str(o.orderType),
+    created_at: str(o.createdAt),
+    expires_at: str(o.expiresAt),
+    signer_address: str(o.signerAddress),
+    maker_address: str(o.makerAddress)
+  };
+}
+
+export function normalizeTrade(raw: unknown): UpstreamTrade {
+  const t = rec(raw);
+  const makers = Array.isArray(t.makerOrders) ? t.makerOrders.map(rec) : [];
+  const traderSide = str(t.traderSide);
+  return {
+    trade_id: str(t.id) ?? "",
+    taker_order_id: str(t.takerOrderId),
+    condition_id: str(t.conditionId),
+    asset_id: str(t.assetId) ?? str(t.tokenId) ?? "",
+    side: normSide(t.side),
+    price: str(t.price) ?? "0",
+    size: str(t.size) ?? "0",
+    status: (str(t.status) ?? "unknown").toUpperCase(),
+    fee_rate_bps: str(t.feeRateBps),
+    trader_side: traderSide === "TAKER" || traderSide === "MAKER" ? traderSide : null,
+    maker_orders: makers.map((m) => ({
+      order_id: str(m.orderId) ?? "",
+      asset_id: str(m.assetId) ?? str(m.tokenId) ?? "",
+      side: normSide(m.side),
+      price: str(m.price) ?? "0",
+      matched_amount: str(m.matchedAmount) ?? "0",
+      fee_rate_bps: str(m.feeRateBps)
+    })),
+    matched_at: str(t.matchedAt),
+    updated_at: str(t.updatedAt),
+    tx_hash: str(t.transactionHash)
+  };
+}
+
+/** Lecture publique (Gamma, CLOB, Data API) via le SDK officiel. */
+export class SdkMarketData implements MarketDataPort {
+  private readonly client: LooseClient;
+
+  constructor(private readonly logger: Logger) {
+    this.client = createPublicClient({ fetch: timeoutFetch(READ_TIMEOUT_MS) }) as unknown as LooseClient;
+  }
+
+  async searchMarkets(query: string, opts: { limit: number; includeClosed: boolean }): Promise<NormalizedMarket[]> {
+    let events: AnyRec[];
+    try {
+      const pag = this.client.search!({
+        q: query,
+        pageSize: Math.min(Math.max(opts.limit, 1), 20),
+        ...(opts.includeClosed ? {} : { eventsStatus: "active" })
+      });
+      const page = await (pag as { firstPage(): Promise<{ items: { events?: unknown[] } }> }).firstPage();
+      events = (page.items.events ?? []).map(rec);
+    } catch (err) {
+      wrapRead(err, "search");
+    }
+    const out: NormalizedMarket[] = [];
+    for (const ev of events) {
+      const markets = Array.isArray(ev.markets) ? ev.markets : [];
+      for (const m of markets) {
+        const nm = normalizeMarket(m, { id: str(ev.id), slug: str(ev.slug), title: str(ev.title) });
+        if (!opts.includeClosed && nm.status.closed === true) continue;
+        out.push(nm);
+        if (out.length >= opts.limit) return out;
+      }
+    }
+    return out;
+  }
+
+  async getMarket(marketId: string): Promise<NormalizedMarket | null> {
+    try {
+      const m = await this.client.fetchMarket!({ id: marketId });
+      return normalizeMarket(m);
+    } catch (err) {
+      if (isNotFound(err)) return null;
+      wrapRead(err, "market");
+    }
+  }
+
+  async getClarifications(marketId: string): Promise<Clarification[]> {
+    try {
+      const items = await firstPageItems<unknown>(this.client.listMarketClarifications!({ marketId }));
+      return items.map(rec).map((c) => ({
+        id: str(c.id) ?? "",
+        content: str(c.content) ?? str(c.text) ?? str(c.clarification) ?? "",
+        clear_book: bool(c.clearBook),
+        posted_at: str(c.createdAt) ?? str(c.postedAt)
+      }));
+    } catch (err) {
+      if (isNotFound(err)) return [];
+      wrapRead(err, "clarifications");
+    }
+  }
+
+  async getResolution(conditionId: string): Promise<ResolutionInfo | null> {
+    try {
+      const list = (await this.client.fetchResolutions!({ conditionIds: [conditionId] })) as unknown[];
+      const r = rec(list[0]);
+      if (!list[0]) return null;
+      const payouts = Array.isArray(r.payouts) ? r.payouts.map((x) => str(x) ?? "") : null;
+      return {
+        condition_id: str(r.conditionId) ?? conditionId,
+        status: str(r.status),
+        was_disputed: bool(r.wasDisputed),
+        last_updated_at: str(r.updatedAt) ?? str(r.lastUpdated),
+        payouts
+      };
+    } catch (err) {
+      if (isNotFound(err)) return null;
+      wrapRead(err, "resolutions");
+    }
+  }
+
+  async getOrderBook(assetId: string): Promise<OrderBookSnapshot | null> {
+    try {
+      const b = await this.client.fetchOrderBook!({ assetId });
+      return normalizeOrderBook(b, assetId);
+    } catch (err) {
+      if (isNotFound(err)) return null;
+      wrapRead(err, "book");
+    }
+  }
+
+  async getLastTradePrice(assetId: string): Promise<{ price: string; side: "buy" | "sell" } | null> {
+    try {
+      const r = rec(await this.client.fetchLastTradePrice!({ assetId }));
+      const price = str(r.price);
+      if (!price) return null;
+      let side: "buy" | "sell" = "buy";
+      try {
+        side = normSide(r.side);
+      } catch {
+        side = "buy";
+      }
+      return { price, side };
+    } catch (err) {
+      if (isNotFound(err)) return null;
+      wrapRead(err, "last_trade_price");
+    }
+  }
+
+  async getMidpoints(assetIds: string[]): Promise<Record<string, string | null>> {
+    const out: Record<string, string | null> = {};
+    if (assetIds.length === 0) return out;
+    try {
+      const r = rec(await this.client.fetchMidpoints!({ assetIds }));
+      for (const id of assetIds) {
+        const v = r[id];
+        out[id] = str(typeof v === "object" ? rec(v).mid : v);
+      }
+      return out;
+    } catch (err) {
+      wrapRead(err, "midpoints");
+    }
+  }
+
+  async getPositions(wallet: string): Promise<UpstreamPosition[]> {
+    try {
+      const out: UpstreamPosition[] = [];
+      const pag = this.client.listPositions!({ user: wallet, pageSize: 100 }) as AsyncIterable<{ items: unknown[] }>;
+      let pages = 0;
+      for await (const page of pag) {
+        for (const item of page.items) {
+          const p = normalizePosition(item);
+          if (p) out.push(p);
+        }
+        if (++pages >= 20) {
+          this.logger.warn("positions tronquées à 20 pages");
+          break;
+        }
+      }
+      return out;
+    } catch (err) {
+      wrapRead(err, "positions");
+    }
+  }
+
+  async checkGeoblock(): Promise<GeoblockResult> {
+    const checked_at = new Date().toISOString();
+    try {
+      const res = await fetch(GEOBLOCK_URL, { signal: AbortSignal.timeout(READ_TIMEOUT_MS), redirect: "error" });
+      if (!res.ok) return { blocked: null, country: null, region: null, checked_at, error: `HTTP ${res.status}` };
+      const body = rec(await res.json());
+      // L'adresse IP renvoyée par l'endpoint n'est volontairement pas conservée.
+      return { blocked: bool(body.blocked), country: str(body.country), region: str(body.region), checked_at, error: null };
+    } catch (err) {
+      return { blocked: null, country: null, region: null, checked_at, error: err instanceof Error ? err.name : "erreur" };
+    }
+  }
+}
+
+type CapturedPayload = { domain: AnyRec; types: AnyRec; primaryType: string; message: AnyRec };
+
+/**
+ * Calcule le hash EIP-712 de l'ordre (= identifiant d'ordre Polymarket) depuis la charge utile signée.
+ * Pour un Deposit Wallet (POLY_1271), le SDK enveloppe l'ordre dans TypedDataSign (ERC-7739) :
+ * l'ordre est alors dans message.contents et le domaine est celui de l'exchange.
+ */
+export function orderHashFromPayload(p: CapturedPayload): string | null {
+  const types = rec(p.types);
+  const orderType = types.Order;
+  if (!Array.isArray(orderType)) return null;
+  let message: AnyRec;
+  if (p.primaryType === "Order") message = p.message;
+  else if (p.primaryType === "TypedDataSign") message = rec(p.message.contents);
+  else return null;
+  const domain = rec(p.domain);
+  // Les types viem sont paramétrés par la définition statique ; ici la définition vient de la charge utile signée.
+  const params = { domain, types: { Order: orderType }, primaryType: "Order", message } as unknown as Parameters<typeof hashTypedData>[0];
+  return hashTypedData(params);
+}
+
+/**
+ * Accès authentifié (live). Construit avec une clé de signer lue depuis un fichier protégé.
+ * Aucune méthode de retrait, transfert, bridge ou signature arbitraire n'est exposée.
+ */
+export class SdkTrading implements TradingPort {
+  private readonly capture: AsyncLocalStorage<{ payloads: CapturedPayload[] }>;
+
+  private constructor(
+    private readonly client: LooseClient,
+    readonly walletAddress: string,
+    readonly signerAddress: string,
+    readonly walletType: string,
+    readonly signerKind: "session_key" | "owner_eoa",
+    captureStore: AsyncLocalStorage<{ payloads: CapturedPayload[] }>,
+    private readonly builderCode: string | undefined
+  ) {
+    this.capture = captureStore;
+  }
+
+  static async create(opts: {
+    keyFile: string;
+    walletAddress: string;
+    signerKind: "session_key" | "owner_eoa";
+    builderCode?: string;
+    logger: Logger;
+  }): Promise<SdkTrading> {
+    const raw = readFileSync(opts.keyFile, "utf8").trim();
+    registerSecret(raw);
+    const inner = privateKey(raw);
+    const capture = new AsyncLocalStorage<{ payloads: CapturedPayload[] }>();
+    const signer = {
+      getAddress: () => inner.getAddress(),
+      signTypedData: async (payload: Parameters<typeof inner.signTypedData>[0]) => {
+        const store = capture.getStore();
+        if (store) store.payloads.push(payload as unknown as CapturedPayload);
+        return inner.signTypedData(payload);
+      },
+      signMessage: (m: Parameters<typeof inner.signMessage>[0]) => inner.signMessage(m),
+      // DTrader n'envoie jamais de transaction on-chain : toute tentative est refusée.
+      sendTransaction: async () => {
+        throw new Error("DTrader refuse toute transaction on-chain");
+      }
+    };
+    const client = (await createSecureClient({
+      signer,
+      wallet: opts.walletAddress,
+      fetch: timeoutFetch(POST_TIMEOUT_MS)
+    })) as unknown as LooseClient & { account?: AnyRec };
+    const account = rec((client as AnyRec).account);
+    const signerAddress = await inner.getAddress();
+    const walletType = str(account.walletType) ?? str(account.type) ?? "unknown";
+    opts.logger.info({ wallet: opts.walletAddress, signer: signerAddress, walletType }, "client Polymarket authentifié");
+    return new SdkTrading(client, opts.walletAddress, signerAddress, walletType, opts.signerKind, capture, opts.builderCode);
+  }
+
+  async getCollateralBalance(): Promise<BalanceAllowance> {
+    try {
+      const r = rec(await fetchBalanceAllowance(this.client as never, { assetType: AssetType.COLLATERAL }));
+      return toBalanceAllowance(r);
+    } catch (err) {
+      wrapRead(err, "balance");
+    }
+  }
+
+  async getConditionalBalance(assetId: string, version: ProtocolVersion): Promise<BalanceAllowance> {
+    try {
+      const assetType = version === "v2" ? AssetType.CONDITIONAL_V2 : AssetType.CONDITIONAL;
+      const r = rec(await fetchBalanceAllowance(this.client as never, { assetType, assetId }));
+      return toBalanceAllowance(r);
+    } catch (err) {
+      wrapRead(err, "conditional_balance");
+    }
+  }
+
+  async listWalletOpenOrders(): Promise<UpstreamOrder[]> {
+    try {
+      const out: UpstreamOrder[] = [];
+      const pag = this.client.listWalletOpenOrders!({}) as AsyncIterable<{ items: unknown[] }>;
+      let pages = 0;
+      for await (const page of pag) {
+        for (const o of page.items) out.push(normalizeUpstreamOrder(o));
+        if (++pages >= 50) break;
+      }
+      return out;
+    } catch (err) {
+      wrapRead(err, "wallet_open_orders");
+    }
+  }
+
+  async getOrder(orderId: string): Promise<UpstreamOrder | null> {
+    try {
+      return normalizeUpstreamOrder(await this.client.fetchOrder!({ orderId }));
+    } catch (err) {
+      if (isNotFound(err)) return null;
+      wrapRead(err, "order");
+    }
+  }
+
+  async listAccountTrades(sinceEpochSeconds: number | null): Promise<UpstreamTrade[]> {
+    try {
+      const out: UpstreamTrade[] = [];
+      const req = sinceEpochSeconds !== null ? { after: String(sinceEpochSeconds) } : {};
+      const pag = this.client.listAccountTrades!(req) as AsyncIterable<{ items: unknown[] }>;
+      let pages = 0;
+      for await (const page of pag) {
+        for (const t of page.items) out.push(normalizeTrade(t));
+        if (++pages >= 50) break;
+      }
+      return out;
+    } catch (err) {
+      wrapRead(err, "trades");
+    }
+  }
+
+  async prepareLimitOrder(input: {
+    assetId: string;
+    side: "buy" | "sell";
+    price: string;
+    size: string;
+    expirationEpochSeconds: number | null;
+    postOnly: boolean;
+  }): Promise<PreparedOrder> {
+    const store = { payloads: [] as CapturedPayload[] };
+    const signed = await this.capture.run(store, () =>
+      this.client.createLimitOrder!({
+        assetId: input.assetId,
+        side: input.side === "buy" ? OrderSide.BUY : OrderSide.SELL,
+        price: input.price,
+        size: input.size,
+        postOnly: input.postOnly,
+        ...(input.expirationEpochSeconds !== null ? { expiration: input.expirationEpochSeconds } : {}),
+        ...(this.builderCode ? { builderCode: this.builderCode } : {})
+      })
+    );
+    const orderPayload = store.payloads.find((p) => p.primaryType === "Order" || p.primaryType === "TypedDataSign");
+    const orderHash = orderPayload ? orderHashFromPayload(orderPayload) : null;
+    if (!orderHash) {
+      throw new Error("Hash d'ordre non calculable : soumission refusée (réconciliation impossible)");
+    }
+    const signedOrder = JSON.parse(JSON.stringify(signed, (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v))) as AnyRec;
+    return { signedOrder, orderHash };
+  }
+
+  async postOrder(prepared: PreparedOrder): Promise<PostOrderOutcome> {
+    let res: AnyRec;
+    try {
+      // Aucun retry : un seul appel HTTP. Le SDK ne réessaie pas postOrder (vérifié dans le code distribué).
+      res = rec(await this.client.postOrder!(prepared.signedOrder));
+    } catch (err) {
+      return classifyPostError(err);
+    }
+    if (res.ok === true) {
+      return {
+        kind: "accepted",
+        orderId: str(res.orderId) ?? "",
+        status: str(res.status) ?? "unknown",
+        makingAmount: str(res.makingAmount),
+        takingAmount: str(res.takingAmount),
+        tradeIds: Array.isArray(res.tradeIds) ? res.tradeIds.map((x) => String(x)) : []
+      };
+    }
+    if (res.ok === false) {
+      return { kind: "rejected", code: str(res.code) ?? "unknown", message: str(res.message) ?? "ordre rejeté" };
+    }
+    throw new UncertainSubmissionError("Réponse de soumission illisible");
+  }
+
+  async cancelOrder(orderId: string): Promise<CancelOutcome> {
+    try {
+      const r = rec(await this.client.cancelOrder!({ orderId }));
+      return toCancelOutcome(r);
+    } catch (err) {
+      wrapRead(err, "cancel");
+    }
+  }
+
+  async cancelAll(): Promise<CancelOutcome> {
+    try {
+      const r = rec(await this.client.cancelAll!());
+      return toCancelOutcome(r);
+    } catch (err) {
+      wrapRead(err, "cancel_all");
+    }
+  }
+
+  async fetchClosedOnlyMode(): Promise<boolean> {
+    try {
+      return Boolean(await this.client.fetchClosedOnlyMode!());
+    } catch (err) {
+      wrapRead(err, "closed_only");
+    }
+  }
+
+  describeVisibility(): { orders: string; trades: string; notifications: string } {
+    if (this.signerKind === "session_key") {
+      return {
+        orders: "fetchOrder/listOpenOrders : ordres de cette session key uniquement ; listWalletOpenOrders : tous les signers du wallet",
+        trades: "listAccountTrades : trades des ordres de cette session key uniquement",
+        notifications: "notifications de cette session key uniquement"
+      };
+    }
+    return { orders: "ordres du signer propriétaire", trades: "trades du signer propriétaire", notifications: "signer propriétaire" };
+  }
+}
+
+function toBalanceAllowance(r: AnyRec): BalanceAllowance {
+  const allowances: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rec(r.allowances))) allowances[k] = typeof v === "bigint" ? v.toString() : String(v);
+  const balance = r.balance;
+  return { balanceBase: typeof balance === "bigint" ? balance.toString() : String(balance ?? "0"), allowances };
+}
+
+function toCancelOutcome(r: AnyRec): CancelOutcome {
+  const canceled = Array.isArray(r.canceled) ? r.canceled.map((x) => String(x)) : [];
+  const notCanceled: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rec(r.notCanceled ?? r.not_canceled))) notCanceled[k] = String(v);
+  return { canceled, notCanceled };
+}
+
+/**
+ * Classification d'un échec de soumission. Règle de sûreté : en cas de doute, l'issue est INCONNUE
+ * (jamais « rejeté »), afin de ne jamais libérer la réservation ni resoumettre aveuglément.
+ */
+export function classifyPostError(err: unknown): PostOrderOutcome {
+  // Erreurs levées AVANT l'envoi HTTP : aucun ordre n'a pu atteindre le CLOB.
+  if (err instanceof UserInputError) return { kind: "rejected", code: "user_input", message: err.message };
+  if (err instanceof SigningError) return { kind: "rejected", code: "signing", message: "Signature impossible" };
+  if (err instanceof RateLimitError) {
+    return { kind: "rejected", code: "rate_limited", message: "Limite de débit Polymarket", ...(err.retryAfter ? { retryAfterSeconds: err.retryAfter } : {}) };
+  }
+  if (err instanceof RequestRejectedError) {
+    const s = err.status;
+    // 4xx explicites et 503 (cancel-only / trading désactivé) et 425 (redémarrage du moteur) : refus certains.
+    // 408 (timeout côté passerelle) reste ambigu : traité comme indéterminé.
+    if ((s >= 400 && s < 500 && s !== 408) || s === 503) {
+      return {
+        kind: "rejected",
+        code: s === 403 ? "restricted" : s === 425 ? "matching_engine_restarting" : s === 503 ? "trading_unavailable" : `http_${s}`,
+        message: err.message,
+        ...(err.retryAfter ? { retryAfterSeconds: err.retryAfter } : {})
+      };
+    }
+  }
+  // 5xx (hors 503), timeout, coupure réseau, réponse illisible : issue indéterminée.
+  throw new UncertainSubmissionError("Issue de la soumission inconnue", { cause: err });
+}

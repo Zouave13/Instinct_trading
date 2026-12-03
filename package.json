@@ -1,0 +1,51 @@
+{
+  "name": "dtrader",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DTrader - service personnel d'accès et d'exécution Polymarket (API HTTPS pour Instinct + bot Telegram)",
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=24.0.0 <25"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "openapi:generate": "tsx scripts/generate-openapi.ts",
+    "openapi:check": "tsx scripts/generate-openapi.ts --check",
+    "secrets:check": "tsx scripts/check-secrets.ts",
+    "migrate": "node dist/cli/migrate.js",
+    "dev:api": "tsx src/main-api.ts",
+    "dev:worker": "tsx src/main-worker.ts",
+    "start:api": "node dist/main-api.js",
+    "start:worker": "node dist/main-worker.js"
+  },
+  "dependencies": {
+    "@fastify/rate-limit": "11.3.0",
+    "@polymarket/client": "0.21.0",
+    "decimal.js": "10.6.0",
+    "fastify": "5.12.8",
+    "grammy": "1.48.0",
+    "pg": "8.23.1",
+    "pino": "10.4.0",
+    "undici": "8.14.0",
+    "viem": "2.58.8",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@apidevtools/swagger-parser": "13.1.0",
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.4",
+    "@types/pg": "8.23.1",
+    "eslint": "10.16.0",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.2"
+  }
+}
