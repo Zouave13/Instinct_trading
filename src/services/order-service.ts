@@ -102,8 +102,9 @@ function mapUpstreamReject(r: Extract<PostOrderOutcome, { kind: "rejected" }>): 
   if (r.code === "rate_limited") return { code: "rate_limited", reason: msg };
   if (r.code === "restricted") return { code: "restriction_geographique", reason: msg };
   if (r.code === "trading_unavailable" || r.code === "matching_engine_restarting") return { code: "upstream_indisponible", reason: msg };
-  if (/allowance/i.test(msg)) return { code: "allowance_insuffisante", reason: msg };
+  // « not enough balance / allowance » (message Polymarket ambigu) -> fonds_insuffisants.
   if (/balance|fund/i.test(msg)) return { code: "fonds_insuffisants", reason: msg };
+  if (/allowance/i.test(msg)) return { code: "allowance_insuffisante", reason: msg };
   if (/tick|price/i.test(msg)) return { code: "prix_invalide", reason: msg };
   if (/size|amount|minimum/i.test(msg)) return { code: "quantite_invalide", reason: msg };
   if (/closed|resolved|not accepting/i.test(msg)) return { code: "marche_ferme", reason: msg };
