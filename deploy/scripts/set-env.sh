@@ -39,7 +39,7 @@ check() {
     POLYMARKET_SIGNER_KIND) [[ "$v" = session_key || "$v" = owner_eoa ]] ;;
     DTRADER_LIVE_ALLOWED|ELIGIBILITY_ATTESTED|TRUST_PROXY) [[ "$v" = true || "$v" = false ]] ;;
     ELIGIBILITY_DECLARED_COUNTRY) [[ -z "$v" || "$v" =~ ^[A-Z]{2}(-[A-Z0-9]{1,3})?$ ]] ;;
-    DTRADER_DOMAIN) [[ "$v" =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]] ;;
+    DTRADER_DOMAIN) [[ "$v" =~ ^[a-z0-9.-]+\.[a-z]{2,}$|^localhost$ ]] ;;
     PUBLIC_BASE_URL|CALLBACK_URL) [[ -z "$v" || "$v" =~ ^https://[a-z0-9.-]+(/[A-Za-z0-9._/-]*)?$ ]] ;;
     *) true ;;
   esac || { echo "$k : valeur invalide" >&2; return 1; }
