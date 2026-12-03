@@ -26,7 +26,8 @@ printf '123456789:%s' "$(openssl rand -hex 20)" > secrets/telegram_bot_token
 chmod 600 secrets/*
 chown 10001:10001 secrets/*
 
-# .env d'un serveur où Telegram a été activé (situation de la mise à jour du 2026-12-03).
+# .env d'un serveur où Telegram a été activé (situation de la mise à jour du 2026-12-03), avec en plus les
+# chemins du signer (fichier de clé VIDE : le live doit rester désactivé sans empêcher le démarrage) et des callbacks.
 {
   echo "DTRADER_DOMAIN=ci.example.test"
   echo "PUBLIC_BASE_URL=https://ci.example.test"
@@ -41,6 +42,12 @@ chown 10001:10001 secrets/*
   echo "TELEGRAM_ALERT_CHAT_ID=1"
   echo "TELEGRAM_BOT_TOKEN_FILE=/run/secrets/telegram_bot_token"
   echo "TELEGRAM_WEBHOOK_SECRET_FILE=/run/secrets/telegram_webhook_secret"
+  # Chemins des secrets du signer et des callbacks déclarés eux aussi (même classe de bug que la migration).
+  echo "POLYMARKET_WALLET_ADDRESS=0x5325bfa20b2faa4907093090b65d340c6ef11aa9"
+  echo "POLYMARKET_SIGNER_KIND=owner_eoa"
+  echo "POLYMARKET_SIGNER_KEY_FILE=/run/secrets/polymarket_signer_key"
+  echo "CALLBACK_URL=https://callback.example.test/hook"
+  echo "CALLBACK_SECRET_FILE=/run/secrets/callback_secret"
   echo "DTRADER_LIVE_ALLOWED=false"
   echo "DTRADER_IMAGE_TAG=$DTRADER_IMAGE_TAG"
 } > .env

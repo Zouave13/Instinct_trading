@@ -123,7 +123,7 @@ Un principal de type `agent` ne peut techniquement pas recevoir le scope `admin`
 | 409 `marche_ferme` | marché fermé ou n'acceptant pas d'ordres | ne pas réessayer |
 | 451 `restriction_geographique` | restriction géographique | ne pas réessayer |
 | 429 `rate_limited` | trop de requêtes | voir §6 |
-| 502 `upstream_indisponible` | Polymarket indisponible : aucun ordre accepté | plus tard, nouveau `client_order_id` (§6) |
+| 502 `upstream_indisponible` (corps JSON de DTrader) | Polymarket indisponible : aucun ordre accepté | plus tard, nouveau `client_order_id` (§6) ; un 502 **sans** ce corps est ambigu (§6) |
 | 503 `donnees_perimees` | carnet ou données trop anciens : aucun ordre envoyé | nouvelle découverte ou lecture, puis **nouveau** `client_order_id` (§6) |
 
 6. **Annuler** : `POST /v1/cancel` avec `{"client_order_id":"inst-20261203-0001"}` (ou `{"order_id":"<order_uuid>"}`).
@@ -140,12 +140,14 @@ Principe : un `client_order_id` désigne **une seule** décision, avec **un seul
 | Situation | Ordre possiblement actif chez Polymarket ? | Que faire |
 | --- | --- | --- |
 | **Aucune réponse** (timeout, coupure) | peut-être | `GET /v1/order/by-client-order-id/{id}`. Si `404 ordre_introuvable`, DTrader n'a rien enregistré : renvoyer **exactement le même corps**. Sinon, suivre l'état, sans rien renvoyer. |
+| Réponse **non JSON** ou sans objet `error` de DTrader (page d'erreur d'un proxy, `502`/`503`/`504` de Caddy pendant un redémarrage) | **peut-être** | ce n'est pas une réponse de DTrader : la requête a pu être traitée. Même conduite qu'« aucune réponse » : vérifier par `client_order_id`, ne **jamais** créer automatiquement un nouvel identifiant. |
 | `202` (`unknown` ou en cours) | peut-être | **ne rien renvoyer**, suivre l'état (`/v1/events` ou `GET …/by-client-order-id/{id}`). DTrader réconcilie par le hash pré-calculé, sans jamais resoumettre. |
 | `500 erreur_interne` | peut-être | comme « aucune réponse » : vérifier d'abord avec `GET …/by-client-order-id/{id}` |
-| Autre erreur JSON (`4xx`, `502`, `503`) | **non** | le refus est définitif pour ce `client_order_id`. Pour retenter la même décision après correction ou attente, prendre un **nouveau** `client_order_id`. |
+| Erreur JSON **de DTrader** (`{"error":{"code":…,"request_id":…}}`) en `4xx`, `502 upstream_indisponible` ou `503 donnees_perimees` | **non** | refus définitif pour ce `client_order_id`, confirmable par `GET …/by-client-order-id/{id}` (état `rejected` ou `404`). Pour retenter la même décision après correction ou attente, prendre un **nouveau** `client_order_id`. |
 | `429 rate_limited` | **non** | attendre le délai indiqué, puis vérifier `GET …/by-client-order-id/{id}` : `404` ⇒ renvoyer le même corps ; refus enregistré ⇒ nouveau `client_order_id` |
 
-- **Ne jamais** générer un nouveau `client_order_id` tant que l'issue d'une décision est **inconnue** (aucune réponse, `202`, `500`, état `received`/`validated`/`submitting`/`unknown`).
+- **Ne jamais** générer un nouveau `client_order_id` tant que l'issue d'une décision est **inconnue** : aucune réponse, réponse non JSON, `202`, `500`, ou état `received`/`validated`/`submitting`/`unknown`.
+- Seul un corps JSON portant `error.code` **et** `request_id` émane de DTrader. Un code HTTP seul ne prouve pas qu'aucun ordre n'a été soumis.
 - Un ordre `unknown` peut devenir `open`, `filled`… ou être clos par l'administrateur après vérification par hash.
 - Lectures (`GET`) : réessayer avec un délai croissant si `retryable: true` (429, 502, 503).
 - `POST /v1/cancel` : rejouable sans risque (idempotent).

@@ -215,6 +215,27 @@ describe("Telegram", () => {
     expect(parts.join("\n")).toBe(long);
   });
 
+  it("/confirm après changement de conditions (tick, marché fermé) : refus, aucun ajustement silencieux du prix", async () => {
+    const prep = await roundtrip("/order 500 yes buy 0.45 10 test_strategy", 120);
+    const code = /\/confirm ([0-9A-F]{8})/.exec(prep!)![1]!;
+    // Entre la préparation et la confirmation, le pas de prix passe à 0.1 : 0.45 n'est plus valide.
+    h.market.books.get("1111")!.tick_size = "0.1";
+    const r = await roundtrip(`/confirm ${code}`, 121);
+    expect(r).toMatch(/Refusé \(prix_invalide\)/);
+    const rows = await h.db.query<{ limit_price: string; state: string }>("SELECT limit_price::text, state FROM orders");
+    // L'intention est enregistrée puis refusée telle quelle : 0.45, jamais arrondie à 0.4 ou 0.5.
+    expect(rows.rows).toEqual([{ limit_price: "0.4500000000", state: "rejected" }]);
+    // Marché fermé entre préparation et confirmation : refus.
+    h.market.books.get("1111")!.tick_size = "0.01";
+    const prep2 = await roundtrip("/order 500 yes buy 0.45 10 test_strategy", 122);
+    const code2 = /\/confirm ([0-9A-F]{8})/.exec(prep2!)![1]!;
+    const m = h.market.markets.get("500")!;
+    h.market.markets.set("500", { ...m, status: { ...m.status, closed: true, accepting_orders: false } });
+    expect(await roundtrip(`/confirm ${code2}`, 123)).toMatch(/^Refusé \(marche_ferme\)/);
+    const open = await h.db.query("SELECT COUNT(*)::int AS n FROM orders WHERE state = 'open'");
+    expect(open.rows[0].n).toBe(0);
+  });
+
   it("le token du bot et le secret du webhook n'apparaissent jamais dans les journaux", async () => {
     await hook(update(50, "/status"), SECRET);
     await hook(update(51, "/status"), "faux_secret_" + "y".repeat(30));
