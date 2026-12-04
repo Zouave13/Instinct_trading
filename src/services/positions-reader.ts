@@ -32,9 +32,11 @@ export const READ_POLICIES = {
   /** Affichage (API, Telegram, CLI) : cache 15 s ; sinon une requête au plus, sans attente ; en échec, dernière
    *  lecture de moins de 15 min servie PÉRIMÉE (stale: true, âge et cause), sinon erreur classée. */
   display: { maxAgeMs: 15_000, staleFallbackMs: 15 * 60_000, waitBackoffMs: 0, maxAttempts: 1 },
-  /** Instantané du worker (base des contrôles d'exposition) : lecture de moins de 30 s, JAMAIS périmée ; attend une
-   *  pause partagée de 60 s au plus ; 2 requêtes au plus par cycle. */
-  snapshot: { maxAgeMs: 30_000, staleFallbackMs: 0, waitBackoffMs: 60_000, maxAttempts: 2 },
+  /** Instantané du worker (base des contrôles d'exposition) : lecture de moins de 30 s, JAMAIS périmée. Reprise
+   *  bornée DANS le cycle : après un échec passager, nouvel essai à la fin de la pause commune (+ jitter), 3 requêtes
+   *  au plus, attente cumulée de 150 s au plus (moins que l'intervalle de 5 min) ; une lecture réussie entre-temps par
+   *  l'API est reprise sans nouvelle requête. Au-delà : échec du cycle (santé en erreur, alerte si l'état dure). */
+  snapshot: { maxAgeMs: 30_000, staleFallbackMs: 0, waitBackoffMs: 150_000, maxAttempts: 3 },
   /** Diagnostic manuel : une requête réelle (hors pause partagée), jamais de cache ni de donnée périmée. */
   probe: { maxAgeMs: 0, staleFallbackMs: 0, waitBackoffMs: 0, maxAttempts: 1 }
 } as const satisfies Record<string, ReadPolicy>;
@@ -55,7 +57,9 @@ export type PositionsRead = {
   backoff_until: string | null;
 };
 
-export const BACKOFF_BASE_MS = 5_000;
+/** Base de 15 s (pause de 7,5 à 15 s au 1er échec) : sur le serveur, deux 429 à 3-5 s d'écart, puis un succès
+ *  22 s après un 429 ; une base plus courte consommait un essai dans la même fenêtre de limitation. */
+export const BACKOFF_BASE_MS = 15_000;
 export const BACKOFF_MAX_MS = 120_000;
 /** Un Retry-After est toujours respecté, dans la limite d'une heure (valeur aberrante bornée). */
 export const RETRY_AFTER_MAX_MS = 3_600_000;

@@ -140,13 +140,37 @@ Preuve sur le serveur (69bba08) :
 Défaut de 69bba08 : chaque essai applicatif (3 par instantané) contenait 2 réessais rapprochés du SDK, soit jusqu'à 9 requêtes par cycle pendant une limitation. L'API et le worker lisaient aussi indépendamment. Correctif (`src/services/positions-reader.ts`, migration `0005_positions_read_state.sql`) :
 - **Mutualisation** : une seule lecture en vol par wallet dans un processus. Entre l'API et le worker, un verrou consultatif PostgreSQL par wallet ; un appel qui attendait reçoit la lecture faite pendant son attente.
 - **Cache court partagé** (table `positions_read_state`) : affichage 15 s, instantané 30 s. Chaque réponse porte origine (`live`/`cache`), `fetched_at`, âge, `complete` et `stale`. `as_of` de `GET /v1/positions` et des instantanés = heure de la lecture Polymarket.
-- **Backoff commun** après un échec passager : 5 s × 2^(n-1), borné à 2 min, jitter entre la moitié et la totalité, jamais inférieur au `Retry-After` (borné à 1 h). Pendant la pause, ni l'API, ni le worker, ni le diagnostic n'envoient de requête.
-- **Un seul niveau de réessai** : `retries: 0` pour le SDK sur cette lecture. Instantané : 2 requêtes au plus par cycle, attente de pause de 60 s au plus. Affichage : 1 requête au plus, sans attente.
+- **Backoff commun** après un échec passager : 5 s × 2^(n-1) en 087ae24 (15 s × 2^(n-1) ensuite, voir ci-dessous), borné à 2 min, jitter entre la moitié et la totalité, jamais inférieur au `Retry-After` (borné à 1 h). Pendant la pause, ni l'API, ni le worker, ni le diagnostic n'envoient de requête.
+- **Un seul niveau de réessai** : `retries: 0` pour le SDK sur cette lecture. Instantané : 2 requêtes au plus par cycle, attente de pause de 60 s au plus (087ae24 ; revu ci-dessous). Affichage : 1 requête au plus, sans attente.
 - **Démarrage étalé** : premier instantané 20 à 35 s après le démarrage du worker ; alertes de prix, portefeuille paper et surveillance des marchés décalés avec jitter.
 - **Diagnostic** : passe par le lecteur coordonné (respecte la pause, la pose en cas d'échec). La requête brute n'est faite qu'avec `--brut`, jamais automatiquement. Observation passive sans aucune requête Polymarket : `node dist/cli/admin.js lectures` (état partagé, compteurs, santé, derniers instantanés).
 - **Jamais de donnée ancienne présentée comme fraîche** : à l'affichage, une lecture de moins de 15 min peut être servie en repli, marquée `stale: true` avec sa cause et la fin de la pause (« PÉRIMÉ… Ne pas décider sur ces chiffres. » sur Telegram). Au-delà : 502 avec le délai restant. L'instantané n'utilise jamais de donnée périmée. La règle d'exposition (instantané complet de moins de 15 min) porte sur l'âge réel de la lecture.
 - **Alertes non masquées** : composant de santé `polymarket_positions` (`degraded` pendant une pause, `error` sur échec non passager) en plus de `live_snapshot` ; la surveillance de santé alerte si l'état dure.
 - **`limit=500`** : pas nécessaire pour 23 positions, toute taille ≥ 23 tient en une requête. Conservé car il minimise le nombre de requêtes quand le wallet grandit (21 positions résolues déjà accumulées ; défaut du SDK 100, maximum 1000). Rien ne relie la taille de page aux 429 : la même URL échoue puis réussit 20 s plus tard.
+
+### Observation de 087ae24 et reprise dans le cycle
+
+Observation sur le serveur :
+- 4 lectures réussies, instantanés complets à 17:08, 17:13, 17:18 et 17:23 UTC ;
+- cycle de 17:28 : 2 requêtes, toutes deux refusées par HTTP 429 (6 tentatives au total, 2 échecs) ;
+- aucun instantané périmé écrit comme frais ;
+- à 17:29:32 : dernier instantané âgé de 364 s, `live_snapshot=error`, `polymarket_positions=degraded`, alors que `backoff_until` (17:28:39) était déjà passé ;
+- deux alertes Telegram vers 17:30 UTC (délai de grâce de 60 s, inchangé).
+
+Analyse :
+- **Refus externe** : les deux 429 viennent de la Data API. DTrader a envoyé 2 requêtes espacées de la pause commune, sans rafale.
+- **Défaut de récupération** (réel) : la première pause (2,5 à 5 s) était plus courte que la fenêtre de limitation, donc le 2e essai est tombé dans la même fenêtre. Le cycle a ensuite abandonné, et plus rien ne relisait après la fin de la pause : l'instantané attendait le cycle suivant (environ 17:33), soit jusqu'à 10 min d'âge, avec des alertes pour une limitation de quelques dizaines de secondes.
+- **Exploitable tel quel**, à condition de suspendre les décisions qui dépendent des positions (sûr par construction) :
+  - politique actuelle (plafonds désactivés) : l'achat ne dépend pas de l'instantané (cash relu en direct), la vente relit l'inventaire au CLOB ;
+  - limites d'exposition actives : achat refusé si l'instantané a plus de 15 min, soit après deux cycles manqués de suite ;
+  - Instinct reçoit `stale: true` (âge, cause) ou un 502 et doit suspendre ce qui en dépend.
+
+Correctif (reprise bornée et coordonnée, dans le même cycle) :
+- pause commune de base 15 s (7,5 à 15 s au 1er échec, puis 15-30, 30-60, 60-120 s ; Retry-After toujours respecté) ;
+- instantané : nouvel essai à la fin de la pause commune + jitter, 3 requêtes au plus par cycle, 150 s d'attente cumulée au plus (moins que l'intervalle de 5 min) ; un Retry-After plus long que ce budget n'entraîne aucune requête de plus dans le cycle ;
+- une lecture réussie entre-temps par l'API ou Telegram est reprise par l'instantané sans nouvelle requête ;
+- refus persistant : échec du cycle après 3 requêtes espacées (environ 35 s), santé en erreur, alerte au-delà du délai de grâce, inchangé ; le cycle suivant respecte la pause exponentielle ;
+- objectif : ni zéro 429, ni alerte supprimée. Une limitation brève (moins de 60 s) se rétablit sans alerte ; une limitation durable alerte comme avant. Chaque 429 reste journalisé et compté (`rate_limited_total`).
 
 ## Mise à jour au réveil (NON exécutée en production)
 

@@ -261,8 +261,9 @@ export class Reconciler {
       bal.balanceBase,
       JSON.stringify(bal.allowances)
     ]);
-    // Lecture coordonnée : réutilise une lecture partagée de moins de 30 s, attend une pause de backoff courte, au plus
-    // 2 requêtes ; JAMAIS de donnée périmée (en échec : erreur classée, santé en erreur, aucun instantané inventé).
+    // Lecture coordonnée : réutilise une lecture partagée de moins de 30 s ; après un échec passager, reprise à la fin
+    // de la pause commune dans ce même cycle (3 requêtes et 150 s d'attente au plus) ; JAMAIS de donnée périmée (en
+    // échec : erreur classée, santé en erreur, aucun instantané inventé).
     const read = await this.positions.read(trading.walletAddress, READ_POLICIES.snapshot);
     const listing = read.listing;
     const positions = listing.positions;

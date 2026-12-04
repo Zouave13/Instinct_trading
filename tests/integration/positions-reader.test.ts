@@ -42,9 +42,9 @@ class ScriptedPositions {
 
 describe("backoff borné, avec jitter, respectant Retry-After", () => {
   it("exponentiel borné à 2 min, jitter entre la moitié et la totalité, Retry-After toujours respecté (borné à 1 h)", () => {
-    expect(computeBackoffMs(1, null, () => 0)).toBe(2_500);
-    expect(computeBackoffMs(1, null, () => 1)).toBe(5_000);
-    expect(computeBackoffMs(3, null, () => 0.5)).toBe(15_000);
+    expect(computeBackoffMs(1, null, () => 0)).toBe(7_500);
+    expect(computeBackoffMs(1, null, () => 1)).toBe(15_000);
+    expect(computeBackoffMs(3, null, () => 0.5)).toBe(45_000);
     for (const r of [0, 0.3, 1]) {
       const v = computeBackoffMs(12, null, () => r);
       expect(v).toBeGreaterThanOrEqual(BACKOFF_MAX_MS / 2);
@@ -171,21 +171,63 @@ describe("lectures de positions coordonnées (API et worker, base partagée)", (
     await expect(r.read(WALLET, snapshotNoWait)).rejects.toBeInstanceOf(UpstreamUnavailableError);
   });
 
-  it("instantané : attend une pause courte, 2 requêtes au plus (aucun réessai du SDK en plus), jamais périmé", async () => {
+  it("instantané, cycle de 17:28 reproduit (deux 429) : reprise À LA FIN de la pause commune, dans le même cycle, sans attendre 5 min", async () => {
+    const { market, reader } = await setup();
+    market.script = [err429(), err429()]; // puis succès
+    const t0 = clock;
+    const read = await reader().read(WALLET, READ_POLICIES.snapshot);
+    expect(read).toMatchObject({ origin: "live", stale: false, complete: true });
+    expect(market.calls).toBe(3); // 3 requêtes au plus par cycle, aucun réessai du SDK en plus
+    // Pauses : fin de la pause commune + jitter (aléa fixé à 0,5) : 11,25 s puis 22,5 s, chacune + 0,5 s.
+    expect(sleeps).toEqual([11_750, 23_000]);
+    expect(clock - t0).toBeLessThan(60_000); // instantané rétabli en moins d'une minute, pas au cycle suivant
+    expect(warnLines()).toHaveLength(2); // chaque 429 reste journalisé avec sa cause
+    expect(await state()).toMatchObject({ consecutive_failures: 0, backoff_until: null });
+    expect(await health()).toBe("ok");
+  });
+
+  it("instantané, refus externe persistant : 3 requêtes espacées puis échec du cycle (jamais périmé) ; le cycle suivant respecte la pause", async () => {
     const { market, reader } = await setup();
     const r = reader();
+    market.script = [err429(), err429(), err429(), err429()];
+    await expect(r.read(WALLET, READ_POLICIES.snapshot)).rejects.toMatchObject({ upstream: { kind: "rate_limited", http_status: 429 } });
+    expect(market.calls).toBe(3);
+    expect(sleeps).toHaveLength(2);
+    expect(sleeps.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(READ_POLICIES.snapshot.waitBackoffMs);
+    expect(await state()).toMatchObject({ consecutive_failures: 3 });
+    expect(await health()).toBe("degraded"); // visible ; alerte si l'état dure au-delà du délai de grâce
+    // Cycle suivant (5 min plus tard) : pause expirée, une requête, 429 => pause plus longue (exponentielle).
+    clock += 300_000;
+    sleeps.length = 0;
     market.script = [err429(), err429(), err429()];
-    await expect(r.read(WALLET, READ_POLICIES.snapshot)).rejects.toMatchObject({ upstream: { kind: "rate_limited" } });
-    expect(market.calls).toBe(2);
-    expect(sleeps).toHaveLength(1);
-    expect(sleeps[0]).toBeGreaterThanOrEqual(3_750); // backoff (jitter fixé à 0,5) + jitter de reprise
-    expect(sleeps[0]).toBeLessThan(5_000);
-    expect(warnLines()).toHaveLength(2);
-    // 429 puis succès : lecture neuve au 2e essai.
-    clock += 60_000;
-    market.script = [err429()];
-    expect(await r.read(WALLET, READ_POLICIES.snapshot)).toMatchObject({ origin: "live", stale: false });
-    expect(market.calls).toBe(4);
+    await expect(r.read(WALLET, READ_POLICIES.snapshot)).rejects.toBeInstanceOf(UpstreamUnavailableError);
+    expect(market.calls).toBeLessThanOrEqual(6);
+    expect(sleeps.every((ms) => ms >= 30_000)).toBe(true); // pauses de 4e échec et au-delà : 30 s au moins
+  });
+
+  it("instantané : Retry-After plus long que le budget d'attente => aucune requête de plus dans ce cycle", async () => {
+    const { market, reader } = await setup();
+    market.script = [err429(200)];
+    await expect(reader().read(WALLET, READ_POLICIES.snapshot)).rejects.toMatchObject({ upstream: { kind: "rate_limited" } });
+    expect(market.calls).toBe(1);
+    expect(sleeps).toHaveLength(0);
+  });
+
+  it("instantané en attente : si l'API relit avec succès après la pause, l'instantané reprend cette lecture sans requête de plus", async () => {
+    const { market, reader } = await setup();
+    const api = reader();
+    const worker = new PositionsReader({
+      db: h.db, market: market.port, logger: h.logger, now: () => clock, random: () => 0.5,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+        await api.read(WALLET, READ_POLICIES.display); // Instinct ou Telegram lit pendant l'attente du worker
+      }
+    });
+    market.script = [err429()]; // puis succès
+    const read = await worker.read(WALLET, READ_POLICIES.snapshot);
+    expect(market.calls).toBe(2); // 429 (worker) + succès (API) ; aucune requête de reprise du worker
+    expect(read).toMatchObject({ origin: "cache", stale: false, age_seconds: 0 });
   });
 
   it("échec non passager (réponse inattendue) : aucun réessai, aucune pause, santé en erreur", async () => {
