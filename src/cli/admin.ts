@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { bootstrap } from "../bootstrap.js";
+import { loadConfig } from "../config/config.js";
 import { DTraderError } from "../domain/errors.js";
+import type { Db } from "../persistence/db.js";
+import { createPool } from "../persistence/db.js";
 import { autonomousPolicy, summarizePolicy } from "../risk/config.js";
 import { createPrincipal, findPrincipalByName } from "../security/principals.js";
 import type { Principal } from "../security/principals.js";
@@ -35,7 +38,39 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/**
+ * Observation PASSIVE des lectures de positions : base de données seulement (aucun client Polymarket, aucun signer,
+ * aucune requête externe) ; état partagé API/worker, santé et derniers instantanés (datés de la lecture).
+ */
+async function lectures(db: Db) {
+  return {
+    maintenant: new Date().toISOString(),
+    etat_partage: (await readStateSummary(db)).map(compactReadState),
+    sante: (
+      await db.query(
+        `SELECT component, status, status_since, updated_at, details FROM component_health
+          WHERE component IN ('live_snapshot', 'polymarket_positions') ORDER BY component`
+      )
+    ).rows,
+    instantanes: (
+      await db.query(
+        `SELECT as_of, details->>'written_at' AS ecrit_a, complete, details->'positions_read' AS lecture, (details->>'positions')::int AS positions
+           FROM portfolio_snapshots WHERE account_id LIKE 'live:%' ORDER BY id DESC LIMIT 6`
+      )
+    ).rows
+  };
+}
+
 const [cmd, ...rest] = process.argv.slice(2);
+if (cmd === "lectures") {
+  const db = createPool(loadConfig().DATABASE_URL, 1);
+  try {
+    process.stdout.write(`${JSON.stringify(await lectures(db), null, 2)}\n`);
+  } finally {
+    await db.end();
+  }
+  process.exit(0);
+}
 // Sortie standard réservée au JSON de résultat : seuls les journaux d'erreur sont émis.
 process.env.LOG_LEVEL = "error";
 const rt = await bootstrap("cli");
@@ -95,27 +130,6 @@ try {
             (SELECT COUNT(*) FROM orders WHERE reconcile_state = 'divergent')::int AS divergents`))[0],
         database: (await q(`SELECT pg_size_pretty(pg_database_size(current_database())) AS taille`))[0],
         positions_reads: (await readStateSummary(rt.db)).map(compactReadState)
-      };
-      break;
-    }
-    case "lectures": {
-      // Observation PASSIVE des lectures de positions (aucune requête Polymarket) : état partagé API/worker,
-      // santé des composants concernés et derniers instantanés (datés de la lecture des positions).
-      out = {
-        maintenant: new Date().toISOString(),
-        etat_partage: (await readStateSummary(rt.db)).map(compactReadState),
-        sante: (
-          await rt.db.query(
-            `SELECT component, status, status_since, updated_at, details FROM component_health
-              WHERE component IN ('live_snapshot', 'polymarket_positions') ORDER BY component`
-          )
-        ).rows,
-        instantanes: (
-          await rt.db.query(
-            `SELECT as_of, details->>'written_at' AS ecrit_a, complete, details->'positions_read' AS lecture, (details->>'positions')::int AS positions
-               FROM portfolio_snapshots WHERE account_id LIKE 'live:%' ORDER BY id DESC LIMIT 6`
-          )
-        ).rows
       };
       break;
     }
