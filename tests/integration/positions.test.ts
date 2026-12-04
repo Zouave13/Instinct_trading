@@ -17,7 +17,8 @@ function pos(over: Partial<UpstreamPosition> & { asset_id: string }): UpstreamPo
     condition_id: null, event_id: null, size: "5", avg_price: "0.8", current_price: "0", current_value: "0", entry_cost: "4", entry_fees: "0.02",
     total_cost: "4.02", unrealized_pnl: "-4.02", realized_pnl: "0", total_pnl: "-4.02", status: "REDEEMABLE", redeemable: true, mergeable: false,
     neg_risk: false, title: "Marché résolu fixture", slug: "fixture-resolu", event_slug: null, outcome: "No", outcome_index: 1, end_date: null,
-    ...over
+    ...over,
+    total_size: over.total_size !== undefined ? over.total_size : (over.size ?? "5")
   };
 }
 
@@ -32,7 +33,7 @@ const HOLLANDE = pos({
 });
 const TALARICO = pos({
   asset_id: "777001", condition_id: cond(2), event_id: "80001", size: "7.7922", avg_price: "0.7699", current_price: "0.7695", current_value: "5.9961",
-  entry_cost: "5.9999", total_cost: "6.0137", unrealized_pnl: "-0.0176", total_pnl: "-0.0176", status: "OPEN", redeemable: false,
+  entry_cost: "5.9999", entry_fees: "0.0138", total_cost: "6.0137", unrealized_pnl: "-0.0038", total_pnl: "-0.0038", status: "OPEN", redeemable: false,
   title: "Will James Talarico be TIME Person of the Year 2026?", slug: "will-james-talarico-be-time-person-of-the-year-2026"
 });
 const OPEN_ZERO = pos({ asset_id: "777002", condition_id: cond(3), status: "OPEN", redeemable: false, current_price: "0", current_value: "0", title: "Ouverte à prix nul" });
@@ -142,11 +143,15 @@ describe("positions live (lecture publique du wallet, faux Data API)", () => {
     const cmd = new TelegramCommands({ db: h.db, services: h.services, principal, allowedUserIds: ["1"], allowedChatIds: ["1"] });
     const ask = async (text: string) => (await cmd.handle({ updateId: Math.floor(Math.random() * 1e9), chatId: "1", userId: "1", text, chatType: "private" }))!;
     const open = await ask("/positions live");
-    expect(open).toMatch(/\[LIVE\] Positions ouvertes : 4 - page 1\/1/);
+    expect(open).toMatch(/\[COMPTE RÉEL\] Positions ouvertes : 4 - page 1\/1/);
+    expect(open).not.toContain("[LIVE]");
     expect(open).toMatch(/Détenues : 26 \(3 ouverte\(s\), 22 résolue\(s\) dont 1 à réclamer, 1 au statut inconnu\)/);
     expect(open).toContain("« Will François Hollande win the 2027 French presidential election? » - No");
     expect(open).toContain("10.7526 parts | prix moyen 0.9299 | prix actuel 0.9575");
-    expect(open).toContain("Valeur 10.2956 $ | investi 10.0349 $ | P&L latent +0.2956 $");
+    expect(open).toContain("Valeur 10.2956 $ | investi 10.0349 $ (dont frais 0.035 $)");
+    expect(open).toContain("P&L publié +0.2956 $ (hors frais) | net calculé +0.2607 $ (frais compris)");
+    expect(open).toContain("P&L publié -0.0038 $ (hors frais) | net calculé -0.0176 $ (frais compris)");
+    expect(open).toContain("Net calculé = valeur - investi frais compris (DTrader)");
     expect(open).toContain("Statut : ouverte | marché 679028 | événement 79987");
     expect(open).toContain("Statut : statut inconnu (reçu : ?)");
     expect(open).toContain("Ouverte à prix nul");

@@ -142,32 +142,80 @@ Le mode reste `read_only` ou `paper` tant que l'activation n'a pas été faite (
 
 Le dépôt de pUSD se fait par l'interface Polymarket. DTrader n'a **aucune** fonction de dépôt, de retrait ou de transfert.
 
-### 5.5 Option A : clé du propriétaire du Proxy (uniquement si vous choisissez cette option)
+### 5.5 Option A : clé du propriétaire du Proxy (compte actuel `0x5325…a9`)
 
-Le live reste désactivé pendant toute cette procédure.
+**Compatibilité.** Le compte est un Proxy Wallet de l'ancien type (implémentation officielle `0x44e9…eb4f`). Le SDK 0.21.0 le classe `OWNER / POLY_PROXY` pour la clé de son propriétaire : ordres de type 1, maker = le proxy, signer = le propriétaire. D'après la documentation Polymarket, ce type de wallet correspond aux comptes ouverts par e-mail ou Google (Magic). Les session keys n'existent pas pour ce type de compte (§3).
 
-1. Sur votre Mac, exportez la clé du propriétaire depuis les paramètres de votre compte Polymarket. Ne la collez **nulle part** ailleurs : ni chat, ni fichier, ni capture.
-2. Sur le serveur, saisissez-la au clavier : saisie masquée, hors historique, format `0x` suivi de 64 caractères hexadécimaux.
+**Pouvoirs exacts.**
+
+| Action | La clé du propriétaire le peut (Polymarket, Polygon) | DTrader le fait avec elle |
+| --- | --- | --- |
+| Signer des ordres CLOB pour le proxy | oui | oui, uniquement maker = `0x5325…a9`, signer = adresse de la clé, contrats d'échange officiels, Polygon ; et seulement quand toutes les barrières du live sont levées |
+| S'authentifier au CLOB (créer, dériver ou révoquer des identifiants API) | oui | au démarrage : signature `ClobAuth`, puis dérivation (ou création, s'il n'en existe aucun) des identifiants API du compte. Aucune révocation |
+| Annuler des ordres | oui, tous ceux du compte | uniquement les ordres créés par DTrader |
+| Transférer ou retirer pUSD, USDC ou des parts (transactions sans gas via le relayer, ou transactions on-chain) | **oui** | **non** : `signMessage` refusé, `sendTransaction` refusé, aucune clé de relayer configurée, aucune route |
+| Approbations (allowances), split, merge, redeem | oui | non (mêmes refus) |
+| Signer un message arbitraire ou se connecter à un autre site | oui | non |
+| Expiration, révocation | aucune ; la clé ne se révoque pas (c'est l'identité du compte) | effacement du fichier sur le serveur |
+
+Les refus de DTrader sont une **liste blanche de signatures** (`src/polymarket/signer-policy.ts`) : seuls `ClobAuth` et `Order` passent, avec contrôle du wallet, du signer, du contrat et de la chaîne. Le reste est refusé (`signMessage`, `Batch`, `SafeTx`, `Withdraw`, `CreateProxy`, `Op`, type inconnu). C'est testé avec le SDK réel, hors ligne : un transfert de pUSD depuis le proxy échoue, et seule l'authentification a été signée.
+
+**Limite à connaître** : ces refus protègent contre une erreur de DTrader ou d'une dépendance, **pas** contre une compromission du serveur. Quiconque lit le fichier de clé (root, ou le compte des conteneurs) dispose de **tout** le compte. Le montant laissé sur le compte est votre décision.
+
+**Procédure.** Aucun ordre n'est possible à aucune étape. Trois verrous indépendants restent fermés :
+- mode `read_only` ;
+- `DTRADER_LIVE_ALLOWED=false` ;
+- aucune stratégie, whitelist ou limite configurée.
+
+1. **Export, sur votre Mac.** Exportez la clé du propriétaire depuis les paramètres du compte Polymarket. Je ne peux pas vérifier ce parcours dans l'interface. Ne la collez **nulle part** ailleurs qu'à l'étape 2 : ni chat, ni Telegram, ni fichier, ni capture.
+2. **Saisie, sur le serveur.** Saisie masquée, hors historique ; préfixe `0x` facultatif. Ensuite, videz le presse-papiers du Mac (`pbcopy < /dev/null`).
 
 ```bash
 sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-secret.sh polymarket_signer_key
 ```
 
-3. Écrivez la configuration, sans redémarrer :
+3. **Vérification hors ligne**, avant toute activation. Un conteneur jetable compare l'adresse publique de la clé au wallet configuré. Les services en marche ne sont pas touchés et aucun appel réseau n'est fait.
 
 ```bash
-sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-env.sh POLYMARKET_WALLET_ADDRESS=0x5325bfa20b2faa4907093090b65d340c6ef11aa9 POLYMARKET_SIGNER_KIND=owner_eoa POLYMARKET_SIGNER_KEY_FILE=/run/secrets/polymarket_signer_key
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/signer-check.sh
 ```
 
-4. Vérifiez **hors ligne** que la clé est bien celle du propriétaire de ce Proxy (seule l'adresse publique s'affiche) :
+Résultat attendu : « clé du PROPRIÉTAIRE de ce Proxy Wallet ». Tout autre résultat (code de sortie 3) signifie que ce n'est pas la bonne clé : **arrêter** et effacer (`signer-check.sh --erase`).
+
+4. **Activation du signer** (lectures authentifiées uniquement). DTrader valide la configuration, puis recrée api et worker.
 
 ```bash
-dtr docker compose run --rm --no-deps -T api node dist/cli/session-key.js relation
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-env.sh POLYMARKET_SIGNER_KIND=owner_eoa POLYMARKET_SIGNER_KEY_FILE=/run/secrets/polymarket_signer_key --apply
 ```
 
-Résultat attendu : `"relation":"OWNER_POLY_PROXY"`. Avec tout autre résultat, **arrêter** : ce n'est pas la bonne clé. Videz alors le fichier (`sudo bash -c ': > /opt/dtrader/Instinct_trading/deploy/secrets/polymarket_signer_key'`) et retirez `POLYMARKET_SIGNER_KEY_FILE`.
+Effets :
+- authentification CLOB, avec dérivation ou création des identifiants API ;
+- lecture du cash pUSD et des allowances du CLOB, des ordres ouverts du wallet (y compris ceux du site) et des trades ;
+- le worker réconcilie toutes les 30 s et prend un instantané (solde, positions, exposition) toutes les 5 min.
 
-5. Appliquez la configuration : `sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-env.sh --apply`. `/status` doit alors indiquer un signer `owner_eoa`. Le live reste bloqué (mode, limites, barrière serveur).
+5. **Contrôles, en lecture.**
+- `polymarket.signer_configured` doit valoir `true`, avec `wallet_type` = `1` (POLY_PROXY, énumération du SDK) et `signer_address` = l'adresse affichée à l'étape 3 ;
+- le composant `polymarket_signer` doit être `ok` ;
+- `live_submission.enabled` doit valoir `false`, avec ses raisons de blocage ;
+- sur Telegram, `/balance` affiche le cash CLOB `[COMPTE RÉEL]`.
+
+```bash
+dtr docker compose exec -T api node dist/cli/admin.js status
+```
+
+Si Polymarket constate un autre type de signer que `OWNER`, DTrader refuse le signer : `polymarket_signer` passe en erreur et DTrader reste en lecture publique.
+
+**Retour arrière** : effacer la clé et désactiver le signer.
+
+```bash
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/signer-check.sh --erase
+```
+
+```bash
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-env.sh POLYMARKET_SIGNER_KEY_FILE= --apply
+```
+
+Les identifiants API créés à l'étape 4 restent associés au compte côté Polymarket. Sans la clé, ils permettent de lire le compte et d'annuler des ordres, mais ni de signer un ordre, ni de retirer des fonds.
 
 ## 6. Expiration (180 jours)
 

@@ -1286,6 +1286,17 @@ components:
         size: { $ref: "#/components/schemas/Decimal" }
         shares: { $ref: "#/components/schemas/Decimal" }
         invested_usd: { $ref: "#/components/schemas/NullableDecimal" }
+        invested_basis: { type: [string, "null"], enum: ["frais compris", "hors frais", null] }
+        pnl:
+          type: object
+          description: "P&L publié par Polymarket (inchangé : latent hors frais d'entrée), frais d'entrée, résultat net calculé par DTrader (current_value - total_cost, sans sortie partielle) et contrôle de cohérence."
+          properties:
+            published: { type: object, properties: { unrealized: { $ref: "#/components/schemas/NullableDecimal" }, realized: { $ref: "#/components/schemas/NullableDecimal" }, total: { $ref: "#/components/schemas/NullableDecimal" } } }
+            entry_fees: { $ref: "#/components/schemas/NullableDecimal" }
+            net_after_fees_calculated: { $ref: "#/components/schemas/NullableDecimal" }
+            net_unavailable_reason: { type: [string, "null"] }
+            published_unrealized_check: { type: string, enum: [coherent, ecart, non_verifiable] }
+          additionalProperties: true
         category: { type: string, enum: [ouverte, resolue_a_reclamer, resolue_perdue, resolue_valeur_inconnue, fermee, statut_inconnu] }
         status_label: { type: string }
         status: { type: [string, "null"], description: "Statut brut publié par le Data API (live)" }

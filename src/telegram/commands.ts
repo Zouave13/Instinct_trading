@@ -32,6 +32,11 @@ type PositionLine = {
   question: string | null; outcome_label: string | null; shares: string | null; avg_price?: string | null; average_price?: string | null;
   current_price?: string | null; mark_price?: string | null; current_value?: string | null; mark_value?: string | null; invested_usd: string | null;
   unrealized_pnl: string | null; total_pnl?: string | null; status?: string | null; status_label: string; category: string;
+  invested_basis?: string | null;
+  pnl?: {
+    published: { unrealized: string | null; realized: string | null; total: string | null };
+    entry_fees: string | null; net_after_fees_calculated: string | null; net_unavailable_reason: string | null; published_unrealized_check: string;
+  };
   market_id: string | null; event_id?: string | null; slug?: string | null;
 };
 type PositionsReply = {
@@ -171,7 +176,7 @@ export class TelegramCommands {
       }
       case "balance": {
         const b = await s.accounts.balance(this.accountArg(args));
-        const tag = b.simulated ? "[PAPER - fictif] " : "";
+        const tag = b.simulated ? "[PAPER - fictif] " : "[COMPTE RÉEL] ";
         if (b.status === "unavailable") return `Solde indisponible : ${"reason" in b ? b.reason : "n/d"}`;
         const ext = "committed_by_external_orders" in b ? `\nEngagé par ordres hors DTrader : ${b.committed_by_external_orders === null ? "inconnu (lecture impossible)" : `${b.committed_by_external_orders} (${b.external_open_orders} ordre(s))`}` : "";
         return `${tag}Solde ${b.currency} : ${fmtNum(b.collateral)}\nRéservé (ordres DTrader actifs) : ${fmtNum(b.reserved_by_open_orders)}${ext}\nDisponible : ${fmtNum(b.available)}\nSource : ${b.source} @ ${b.as_of}${b.stale ? " (PÉRIMÉ)" : ""}`;
@@ -358,7 +363,7 @@ export class TelegramCommands {
     const c = r.counts ?? ({} as Record<string, number>);
     const resolved = (c.resolue_a_reclamer ?? 0) + (c.resolue_perdue ?? 0) + (c.resolue_valeur_inconnue ?? 0);
     const head = [
-      `[LIVE] Positions ${VIEW_TITLES[view]} : ${r.total_in_view ?? 0} - page ${page}/${pages}`,
+      `[COMPTE RÉEL] Positions ${VIEW_TITLES[view]} : ${r.total_in_view ?? 0} - page ${page}/${pages}`,
       `Détenues : ${r.held_total ?? 0} (${c.ouverte ?? 0} ouverte(s), ${resolved} résolue(s) dont ${c.resolue_a_reclamer ?? 0} à réclamer, ${c.statut_inconnu ?? 0} au statut inconnu)`
     ];
     if (r.complete === false) head.push(`ATTENTION : liste incomplète (${r.incomplete_reason ?? "pagination interrompue"}) ; compteurs partiels.`);
@@ -367,16 +372,26 @@ export class TelegramCommands {
     }
     const body = r.positions.map((p, i) => {
       const ref = p.market_id ? `marché ${p.market_id}` : `ID marché inconnu${p.slug ? ` (slug ${untrusted(p.slug, 60)})` : ""}`;
-      const pnl = p.unrealized_pnl !== null || p.total_pnl !== null ? `P&L latent ${usd(p.unrealized_pnl, true)} | total ${usd(p.total_pnl, true)}` : "P&L n/d";
+      const x = p.pnl;
+      const realized = x?.published.realized ?? null;
+      const published =
+        realized !== null && /^-?\d+(\.\d+)?$/.test(realized) && !new D(realized).isZero()
+          ? `P&L publié ${usd(x?.published.total, true)} (latent ${usd(x?.published.unrealized, true)}, réalisé ${usd(realized, true)})`
+          : `P&L publié ${usd(x?.published.unrealized ?? p.unrealized_pnl, true)} (hors frais)`;
+      const net = x?.net_after_fees_calculated ? `net calculé ${usd(x.net_after_fees_calculated, true)} (frais compris)` : `net calculé n/d${x?.net_unavailable_reason ? ` (${x.net_unavailable_reason})` : ""}`;
+      const gap = x?.published_unrealized_check === "ecart" ? " | ÉCART publié/calculé : à vérifier" : "";
+      const invested = `investi ${usd(p.invested_usd)}${p.invested_basis === "frais compris" && p.pnl?.entry_fees ? ` (dont frais ${usd(p.pnl.entry_fees)})` : p.invested_basis === "hors frais" ? " (hors frais)" : ""}`;
       return [
         `${(page - 1) * perPage + i + 1}. « ${untrusted(p.question, 90)} » - ${untrusted(p.outcome_label, 30)}`,
         `   ${fmtNum(p.shares)} parts | prix moyen ${fmtNum(p.avg_price)} | prix actuel ${fmtNum(p.current_price)}`,
-        `   Valeur ${usd(p.current_value)} | investi ${usd(p.invested_usd)} | ${pnl}`,
+        `   Valeur ${usd(p.current_value)} | ${invested}`,
+        `   ${published} | ${net}${gap}`,
         `   Statut : ${p.status_label}${p.category === "statut_inconnu" ? ` (reçu : ${untrusted(p.status, 20)})` : ""} | ${ref}${p.event_id ? ` | événement ${p.event_id}` : ""}`
       ].join("\n");
     });
     const foot: string[] = [];
     if ((r.missing_market_id ?? 0) > 0) foot.push(`${r.missing_market_id} position(s) détenue(s) sans ID de marché (enrichissement Gamma indisponible) : référence = slug.`);
+    if (r.positions.length > 0) foot.push("P&L publié = chiffres Polymarket (latent hors frais d'entrée). Net calculé = valeur - investi frais compris (DTrader).");
     if (r.next_cursor) foot.push(`Suite : /positions ${view} ${page + 1}`);
     foot.push(`Vues : ${POSITION_VIEWS.filter((v) => v !== view).map((v) => `/positions ${v}`).join(" | ")}`);
     return [...head, ...body, ...foot].join("\n");

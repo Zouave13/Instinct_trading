@@ -21,7 +21,9 @@ case "$name" in
   telegram_bot_token)
     [[ "$value" =~ ^[0-9]{6,12}:[A-Za-z0-9_-]{30,64}$ ]] || { echo "Format de token de bot inattendu : refusé." >&2; exit 1; } ;;
   polymarket_signer_key)
-    [[ "$value" =~ ^0x[0-9a-fA-F]{64}$ ]] || { echo "Format attendu : 0x suivi de 64 caractères hexadécimaux." >&2; exit 1; } ;;
+    # Clé exportée avec ou sans préfixe 0x (selon l'outil d'export) : enregistrée avec le préfixe.
+    if [[ "$value" =~ ^[0-9a-fA-F]{64}$ ]]; then value="0x$value"; fi
+    [[ "$value" =~ ^0x[0-9a-fA-F]{64}$ ]] || { echo "Format attendu : 64 caractères hexadécimaux (préfixe 0x facultatif)." >&2; exit 1; } ;;
   callback_secret|telegram_webhook_secret)
     [[ "$value" =~ ^[A-Za-z0-9_-]{32,256}$ ]] || { echo "32 à 256 caractères [A-Za-z0-9_-] requis." >&2; exit 1; } ;;
 esac
@@ -31,4 +33,9 @@ unset value
 chmod 600 "$tmp"
 if [ "$(id -u)" = "0" ]; then chown 10001:10001 "$tmp"; fi
 mv -f "$tmp" "secrets/$name"
-echo "Enregistré : deploy/secrets/$name (600). Redémarrer les services concernés : docker compose up -d --force-recreate api worker"
+if [ "$name" = "polymarket_signer_key" ]; then
+  echo "Enregistré : deploy/secrets/$name (600). Les services en marche ne la lisent PAS encore."
+  echo "Étape suivante, hors ligne : sudo $(pwd)/scripts/signer-check.sh"
+else
+  echo "Enregistré : deploy/secrets/$name (600). Redémarrer les services concernés : docker compose up -d --force-recreate api worker"
+fi

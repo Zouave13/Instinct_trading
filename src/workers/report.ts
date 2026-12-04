@@ -13,7 +13,7 @@ export async function buildReport(db: Db, s: Services, periodKey: string | null)
   const lines: string[] = [`Rapport DTrader${periodKey ? ` (${periodKey})` : ""} - ${now} [${tz}]`, `Mode : ${st.mode}${st.paused ? " (PAUSE)" : ""}`];
   try {
     const b = await s.accounts.balance(undefined);
-    lines.push(`${b.simulated ? "[PAPER] " : "[LIVE] "}Solde ${fmtNum(b.collateral)} | réservé ${fmtNum(b.reserved_by_open_orders)} | dispo ${fmtNum(b.available)}${b.stale ? " (périmé)" : ""}`);
+    lines.push(`${b.simulated ? "[PAPER] " : "[COMPTE RÉEL] "}Solde ${fmtNum(b.collateral)} | réservé ${fmtNum(b.reserved_by_open_orders)} | dispo ${fmtNum(b.available)}${b.stale ? " (périmé)" : ""}`);
   } catch {
     lines.push("Solde : indisponible");
   }

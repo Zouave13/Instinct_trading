@@ -56,6 +56,19 @@ Défaut constaté en production sur 2249d30 : `/positions live` affichait 20 lig
   - le marché et le prix ne surveillent plus les positions déjà résolues (sinon, 21 notifications « marché résolu » d'un coup).
 - **Écart de documentation constaté** : le filtre de requête `REDEEMABLE` renvoie aussi les positions perdues (le SDK annonce « gagnantes seulement »). DTrader ne s'appuie pas sur ce filtre.
 
+## Recette Telegram des positions (2026-12-04) et suites
+
+Recette validée par l'utilisateur sur d689b85 : les 2 positions ouvertes s'affichent avec leurs titres, et les 21 positions résolues sont séparées et paginées. Ajustements :
+- libellé `[COMPTE RÉEL]` sur les lectures, au lieu de `[LIVE]` ;
+- P&L expliqué. Le latent publié par Polymarket est calculé hors frais d'entrée : Hollande 10,2956 - 9,9999 = 0,2957 ≈ 0,2956 ; Talarico 5,9961 - 5,9999 = -0,0038. Le résultat net frais compris est calculé à part : +0,2607 et -0,0176. Les données amont ne sont jamais modifiées.
+
+Signer du compte actuel (option A) :
+- procédure et pouvoirs exacts dans docs/compte-polymarket.md §5.5 ;
+- liste blanche de signatures ;
+- `signer-check.sh` (vérification hors ligne, effacement).
+
+Non exécuté : aucune clé saisie, aucun signer activé, aucun ordre possible.
+
 ## Mise à jour au réveil (NON exécutée en production)
 
 Le `deploy.sh` en production (cfbb359) est l'ancienne version : on récupère d'abord le commit, pour que la **nouvelle** version du script s'exécute dès le départ. La sauvegarde est configurée avant la migration 0003 (ajout d'une colonne avec valeur par défaut, compatible avec l'ancien code en cas de retour arrière).

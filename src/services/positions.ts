@@ -73,6 +73,46 @@ export function countByCategory(categories: PositionCategory[]): Record<Position
   return out;
 }
 
+// --------------------------------------------------------------------------------------------- P&L
+/** Tolérance du contrôle de cohérence : le Data API arrondit ses montants à 4 décimales. */
+const PNL_TOLERANCE = new D("0.0005");
+
+/**
+ * P&L : les valeurs publiées par Polymarket sont restituées TELLES QUELLES. Constat sur l'API réelle (2026-12-04) :
+ *  - latent publié = current_value - entry_cost_usdc, donc HORS frais d'entrée ;
+ *  - à la résolution, Polymarket passe les frais d'entrée en P&L réalisé (total = valeur - coût frais compris).
+ * DTrader calcule à part, sans rien modifier, un résultat net frais compris = current_value - total_cost, seulement
+ * s'il n'y a pas eu de sortie partielle (sinon le coût publié couvre aussi des parts vendues).
+ */
+export function explainPnl(p: Pick<UpstreamPosition, "current_value" | "entry_cost" | "total_cost" | "entry_fees" | "unrealized_pnl" | "realized_pnl" | "total_pnl" | "size" | "total_size">) {
+  const value = dec(p.current_value);
+  const entry = dec(p.entry_cost);
+  const total = dec(p.total_cost);
+  const unreal = dec(p.unrealized_pnl);
+  const size = dec(p.size);
+  const totalSize = dec(p.total_size);
+  const partialExit = size !== null && totalSize !== null ? !size.eq(totalSize) : null;
+  let net: string | null = null;
+  let reason: string | null = null;
+  if (value === null || total === null) reason = "valeur ou coût frais compris non publié";
+  else if (partialExit === null) reason = "total_size non publié : sortie partielle impossible à exclure";
+  else if (partialExit) reason = "sortie partielle : le coût publié couvre aussi des parts vendues";
+  else net = value.minus(total).toFixed();
+  let check: "coherent" | "ecart" | "non_verifiable" = "non_verifiable";
+  if (unreal !== null && value !== null && entry !== null && partialExit === false) {
+    check = unreal.minus(value.minus(entry)).abs().lte(PNL_TOLERANCE) ? "coherent" : "ecart";
+  }
+  return {
+    published: { unrealized: p.unrealized_pnl, realized: p.realized_pnl, total: p.total_pnl },
+    published_basis: "Polymarket : latent = valeur - coût d'entrée hors frais ; frais d'entrée passés en réalisé à la résolution",
+    entry_fees: p.entry_fees,
+    net_after_fees_calculated: net,
+    net_formula: "current_value - total_cost (calcul DTrader, frais compris)",
+    net_unavailable_reason: reason,
+    published_unrealized_check: check
+  };
+}
+
 // --------------------------------------------------------------------------------------------- pagination
 type Cursor = { o: number; v: string };
 export function encodePositionsCursor(c: Cursor): string {
@@ -206,6 +246,8 @@ export function presentLivePosition(p: UpstreamPosition, meta: { byAsset: Map<st
     status_label: CATEGORY_LABELS[category],
     shares: p.size,
     invested_usd: p.total_cost ?? p.entry_cost,
+    invested_basis: p.total_cost !== null ? "frais compris" : p.entry_cost !== null ? "hors frais" : null,
+    pnl: explainPnl(p),
     metadata_source: {
       question: p.title ? "data_api" : question ? "asset_meta" : null,
       market_id: marketId ? "asset_meta" : null,

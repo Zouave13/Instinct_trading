@@ -16,6 +16,7 @@ import { readSecretFile } from "../config/config.js";
 import type { Logger } from "../observability/logger.js";
 import { registerSecret } from "../security/redact.js";
 import { normalizeMarket, normSide, rec, str, bool, num } from "./normalize.js";
+import { assertAllowedTypedData, SignaturePolicyError } from "./signer-policy.js";
 import type {
   BalanceAllowance,
   CancelOutcome,
@@ -125,6 +126,7 @@ export function normalizePosition(raw: unknown): UpstreamPosition | null {
     unrealized_pnl: str(p.unrealizedPnl),
     realized_pnl: str(p.realizedPnl),
     total_pnl: str(p.totalPnl),
+    total_size: str(p.totalSize),
     status: str(p.status),
     redeemable: bool(p.redeemable),
     mergeable: bool(p.mergeable),
@@ -392,6 +394,32 @@ export function orderHashFromPayload(p: CapturedPayload): string | null {
  * Accès authentifié (live). Construit avec une clé de signer lue depuis un fichier protégé.
  * Aucune méthode de retrait, transfert, bridge ou signature arbitraire n'est exposée.
  */
+/**
+ * Signer remis au SDK : liste blanche (signer-policy.ts) = authentification CLOB et ordres du wallet configuré.
+ * signMessage et sendTransaction sont toujours refusés (transactions sans gas d'un Proxy Wallet, transferts, retraits).
+ */
+export function restrictedSigner(
+  inner: ReturnType<typeof privateKey>,
+  policy: { wallet: string; signer: string; signerKind: "session_key" | "owner_eoa" },
+  capture?: AsyncLocalStorage<{ payloads: CapturedPayload[] }>
+) {
+  return {
+    getAddress: () => inner.getAddress(),
+    signTypedData: async (payload: Parameters<typeof inner.signTypedData>[0]) => {
+      assertAllowedTypedData(payload as unknown as Parameters<typeof assertAllowedTypedData>[0], policy);
+      const store = capture?.getStore();
+      if (store) store.payloads.push(payload as unknown as CapturedPayload);
+      return inner.signTypedData(payload);
+    },
+    signMessage: async (_m?: unknown): Promise<never> => {
+      throw new SignaturePolicyError("signMessage non autorisé (transactions sans gas, transferts, retraits)");
+    },
+    sendTransaction: async (_t?: unknown): Promise<never> => {
+      throw new Error("DTrader refuse toute transaction on-chain");
+    }
+  };
+}
+
 export class SdkTrading implements TradingPort {
   private readonly capture: AsyncLocalStorage<{ payloads: CapturedPayload[] }>;
 
@@ -421,19 +449,7 @@ export class SdkTrading implements TradingPort {
     registerSecret(raw);
     const inner = privateKey(raw);
     const capture = new AsyncLocalStorage<{ payloads: CapturedPayload[] }>();
-    const signer = {
-      getAddress: () => inner.getAddress(),
-      signTypedData: async (payload: Parameters<typeof inner.signTypedData>[0]) => {
-        const store = capture.getStore();
-        if (store) store.payloads.push(payload as unknown as CapturedPayload);
-        return inner.signTypedData(payload);
-      },
-      signMessage: (m: Parameters<typeof inner.signMessage>[0]) => inner.signMessage(m),
-      // DTrader n'envoie jamais de transaction on-chain : toute tentative est refusée.
-      sendTransaction: async () => {
-        throw new Error("DTrader refuse toute transaction on-chain");
-      }
-    };
+    const signer = restrictedSigner(inner, { wallet: opts.walletAddress, signer: await inner.getAddress(), signerKind: opts.signerKind }, capture);
     const client = (await createSecureClient({
       signer,
       wallet: opts.walletAddress,

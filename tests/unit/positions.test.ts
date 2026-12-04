@@ -7,6 +7,7 @@ import {
   ConditionLookupCache,
   decodePositionsCursor,
   encodePositionsCursor,
+  explainPnl,
   inView,
   paginate,
   presentLivePosition
@@ -149,5 +150,40 @@ describe("positions : pagination et cache borné", () => {
     expect(c.isFresh("0xa", 10)).toBe(false); // évincé (le plus ancien)
     expect(c.isFresh("0xd", 10)).toBe(true);
     expect(c.isFresh("0xd", 5000)).toBe(false); // expiré
+  });
+});
+
+describe("positions : P&L publié, frais et résultat net calculé (données réelles du 2026-12-04)", () => {
+  const base = { realized_pnl: "0", size: "1", total_size: "1" };
+  it("Hollande et Talarico : latent publié hors frais (cohérent), net frais compris calculé, données amont inchangées", () => {
+    const hol = { ...base, current_value: "10.2956", entry_cost: "9.9999", entry_fees: "0.035", total_cost: "10.0349", unrealized_pnl: "0.2956", total_pnl: "0.2956", size: "10.7526", total_size: "10.7526" };
+    const h = explainPnl(hol);
+    expect(h.published).toEqual({ unrealized: "0.2956", realized: "0", total: "0.2956" });
+    expect(h.net_after_fees_calculated).toBe("0.2607");
+    expect(h.published_unrealized_check).toBe("coherent"); // 10.2956 - 9.9999 = 0.2957 : arrondi à 0.0001
+    expect(hol.unrealized_pnl).toBe("0.2956");
+    const tal = explainPnl({ ...base, current_value: "5.9961", entry_cost: "5.9999", entry_fees: "0.0138", total_cost: "6.0137", unrealized_pnl: "-0.0038", total_pnl: "-0.0038", size: "7.7922", total_size: "7.7922" });
+    expect(tal.net_after_fees_calculated).toBe("-0.0176");
+    expect(tal.published_unrealized_check).toBe("coherent");
+  });
+
+  it("résolue perdue : Polymarket passe les frais en réalisé ; total publié ≈ net calculé", () => {
+    const x = explainPnl({ current_value: "0", entry_cost: "5.4739", entry_fees: "0.04105", total_cost: "5.51495", unrealized_pnl: "-5.4739", realized_pnl: "-0.0411", total_pnl: "-5.515", size: "6.44", total_size: "6.44" });
+    expect(x.published).toEqual({ unrealized: "-5.4739", realized: "-0.0411", total: "-5.515" });
+    expect(x.net_after_fees_calculated).toBe("-5.51495");
+    expect(x.published_unrealized_check).toBe("coherent");
+  });
+
+  it("sortie partielle ou champ absent : net non calculé, avec la raison ; écart signalé sans corriger l'amont", () => {
+    const partial = explainPnl({ ...base, current_value: "3", entry_cost: "4", entry_fees: "0", total_cost: "4", unrealized_pnl: "-1", total_pnl: "1", size: "5", total_size: "10" });
+    expect(partial.net_after_fees_calculated).toBeNull();
+    expect(partial.net_unavailable_reason).toMatch(/sortie partielle/);
+    expect(partial.published_unrealized_check).toBe("non_verifiable");
+    const missing = explainPnl({ ...base, current_value: null, entry_cost: "4", entry_fees: null, total_cost: null, unrealized_pnl: null, total_pnl: null });
+    expect(missing.net_after_fees_calculated).toBeNull();
+    expect(missing.net_unavailable_reason).toMatch(/non publié/);
+    const gap = explainPnl({ ...base, current_value: "10", entry_cost: "9", entry_fees: "0.1", total_cost: "9.1", unrealized_pnl: "0.5", total_pnl: "0.5" });
+    expect(gap.published_unrealized_check).toBe("ecart");
+    expect(gap.published.unrealized).toBe("0.5"); // restitué tel quel
   });
 });

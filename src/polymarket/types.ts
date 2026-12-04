@@ -140,6 +140,8 @@ export type UpstreamPosition = {
   unrealized_pnl: string | null;
   realized_pnl: string | null;
   total_pnl: string | null;
+  /** Parts achetées au total (total_size) ; différent de size en cas de sortie partielle. */
+  total_size: string | null;
   status: string | null;
   redeemable: boolean | null;
   mergeable: boolean | null;

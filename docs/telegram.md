@@ -130,6 +130,10 @@ Pour toutes les commandes :
 4. `/balance`, `/positions` : chiffres réels avec leur source. « Indisponible » indique une lecture impossible, à distinguer d'une liste vide.
 5. `/positions` puis `/positions resolues`, `/positions a_reclamer`, `/positions toutes 2` : chaque ligne donne la question, l'outcome, les **parts** détenues, le prix moyen, le prix actuel, la valeur et le montant **investi** (en dollars, frais compris), le P&L publié, le statut et l'ID du marché (ou « ID marché inconnu » avec le slug si Gamma n'a pas pu être lu).
 
+**Libellés.** `[COMPTE RÉEL]` marque une lecture du compte Polymarket réel (positions, solde, rapport) : il ne signifie **pas** que la soumission live est activée. `[LIVE]` est réservé aux ordres réellement soumis à Polymarket. `[PAPER]` signale le compte fictif.
+
+**P&L.** « P&L publié » restitue les chiffres de Polymarket tels quels : le latent est calculé hors frais d'entrée, et à la résolution Polymarket passe ces frais en réalisé. « Net calculé » est un calcul de DTrader : valeur moins montant investi frais compris. Il n'est pas fait en cas de sortie partielle. Un écart entre le latent publié et le calcul est signalé, jamais corrigé.
+
 **Positions : règles de classement.** Le statut publié par le Data API v2 décide, jamais le prix :
 - `OPEN` : ouverte, même à prix nul ;
 - `REDEEMABLE` : marché résolu, parts encore détenues ; gagnante (valeur > 0 : à réclamer), perdue (valeur 0 : rien à réclamer) ou valeur inconnue ;
