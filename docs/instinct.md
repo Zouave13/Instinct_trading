@@ -58,21 +58,62 @@ Ce jalon ne permet **aucun ordre** : le mode initial est `read_only` et la confi
 
 ## 4. Matrice de permissions
 
+Architecture : Instinct → API HTTPS DTrader → moteur partagé → Polymarket. Telegram est l'interface de supervision du **même** moteur ; ce n'est pas un relais pour Instinct.
+
 | Action | Route | Scope | Instinct |
 | --- | --- | --- | --- |
 | Tests de connexion | `GET /v1/ping`, `POST /v1/connection-test` | read | oui |
-| Marchés, carnets, prix | `GET /v1/markets/search`, `/v1/market/{id}`, `/v1/book`, `/v1/price` | read | oui |
-| État, solde, positions, ordres, fills, risque (lecture), événements | `GET /v1/status`, `/balance`, `/positions`, `/orders`, `/fills`, `/risk`, `/events`, `/order/…` | read | oui |
-| Passer un ordre LIMIT | `POST /v1/order` | trade | oui (dans les limites) |
-| Annuler un ordre | `POST /v1/cancel` | cancel | oui |
-| Pause protectrice (bloque les nouveaux ordres) | `POST /v1/pause` | cancel | oui |
-| Reprise après pause | `POST /v1/admin/resume` | admin | **non** |
-| Modifier limites, whitelist, stratégies | `PUT /v1/admin/risk-config` | admin | **non** |
+| Marchés (recherche, règles, statut, résolution), carnets, prix | `GET /v1/markets/search`, `/v1/market/{id}`, `/v1/book`, `/v1/price` | read | oui |
+| État, politique, solde, positions, ordres, fills, stratégies, événements | `GET /v1/status`, `/v1/risk`, `/balance`, `/positions`, `/orders`, `/fills`, `/strategies`, `/events`, `/order/…` | read | oui |
+| Passer un ordre LIMIT (ouvrir, augmenter, réduire, fermer, y compris une position ouverte avant DTrader) | `POST /v1/order` | trade | oui, sans confirmation humaine une fois le live activé |
+| Annuler un ordre (les siens) | `POST /v1/cancel` | cancel | oui |
+| Annuler **tous ses propres** ordres actifs | `POST /v1/cancel-own` | cancel | oui (jamais ceux d'un autre principal, ni ceux passés hors DTrader) |
+| Suspension protectrice (bloque les nouveaux ordres, n'annule rien) | `POST /v1/pause` | cancel | oui : suspension **agent** |
+| Lever **sa** suspension | `POST /v1/resume` | trade | oui ; une pause de l'**administrateur** reste active |
+| Lever une pause administrateur | `POST /v1/admin/resume` | admin | **non** |
+| Modifier la politique de risque | `PUT /v1/admin/risk-config` | admin | **non** |
 | Changer de mode, activer le live | `POST /v1/admin/mode` | admin | **non** |
-| Annuler tout | `POST /v1/admin/cancel-all` | admin | **non** (Telegram : `/cancel_all` pour l'utilisateur) |
-| Retrait, transfert, bridge, signature arbitraire | — | — | **n'existe pas** |
+| Annuler tous les ordres DTrader | `POST /v1/admin/cancel-all` | admin | **non** (Telegram : `/cancel_all` pour l'utilisateur) |
+| Retrait, transfert, bridge, approbation, signature arbitraire, redeem | — | — | **n'existe pas** |
 
-Un principal de type `agent` ne peut techniquement pas recevoir le scope `admin` (refus au moment de la création).
+Un principal de type `agent` ne peut techniquement pas recevoir le scope `admin` (refus au moment de la création). Instinct ne reçoit jamais la clé du propriétaire, les identifiants Polymarket, le token du bot Telegram, l'accès SSH, ni la gestion des secrets ou du serveur.
+
+**Limite à connaître.** La clé du propriétaire reste exclusivement sur le serveur. Les restrictions de DTrader (liste blanche de signatures, absence de route de retrait) ne réduisent **pas** son pouvoir réel sur le compte : une compromission du serveur exposerait tout le compte (`docs/compte-polymarket.md` §5.5).
+
+## 4 bis. Politique de risque active (lecture : `GET /v1/risk`, `GET /v1/status` → `policy`)
+
+Politique de l'utilisateur (2026-12-04) : « Tous marchés éligibles ; stratégies dynamiques ; totalité du capital disponible ; pas de plafond métier personnalisé ; pas de stop-loss automatique. »
+
+- **Marchés** : `markets.mode = all_eligible`. Tout marché découvert via DTrader, ouvert et acceptant des ordres, est négociable. Les juridictions restent contrôlées par la barrière live.
+- **Stratégies** : `strategies.mode = dynamic`. Tout `strategy_id` au format `[A-Za-z0-9_.:-]`, de 1 à 64 caractères, est accepté et enregistré pour l'attribution. Le registre est borné (500 identifiants) : au-delà, réutiliser un identifiant existant. Une stratégie est une étiquette d'attribution, jamais du code exécuté par le serveur.
+- **Limites métier** : toutes `"disabled"`, et réserve de cash `"0"`. Désactivé ne veut pas dire « grand nombre ».
+- **Ce qui reste toujours contrôlé** (protections techniques et d'exécution) :
+  - cash réel, frais et engagements existants (ordres DTrader et ordres hors DTrader) ;
+  - inventaire pour les ventes (pas de vente à découvert) ;
+  - réservations atomiques entre requêtes concurrentes ;
+  - ordres LIMIT uniquement ; prix, tick, précision et taille minimale sans arrondi ;
+  - découverte et provenance des assets ; marché ouvert ;
+  - fraîcheur du carnet (60 s) ;
+  - anti-boucle : 30 ordres validés par minute, refus `429 rate_limited` ; protection technique, pas un plafond financier ;
+  - débit HTTP : 120 requêtes par minute et par token ;
+  - éligibilité ;
+  - vue complète des ordres ouverts du compte (sinon `409 vue_ordres_incomplete`).
+- **Pas de levier, pas de vente à découvert non couverte, pas d'arbitrage atomique** : ces mécanismes n'existent pas dans DTrader.
+- Un arrêt technique (pause, suspension, redémarrage) n'annule aucun ordre et ne liquide aucune position.
+
+## 4 ter. Résultats et attribution
+
+- `GET /v1/positions` (par défaut, positions ouvertes ; `view=resolues|a_reclamer|toutes`) donne, par position :
+  - le P&L **publié** par Polymarket (latent hors frais d'entrée ; réalisé à la résolution) ;
+  - les frais ;
+  - le **net calculé** frais compris, quand il est calculable ;
+  - la **provenance** : `hors_dtrader`, `dtrader` ou `mixte`, avec les stratégies concernées. Une position ouverte avant DTrader est gérable, mais non attribuée.
+- `GET /v1/strategies` donne, par `strategy_id` :
+  - les ordres par état : actifs, exécutés, partiels, rejetés, non exécutés, incertains ;
+  - les flux : achats, ventes, frais, cash réservé ;
+  - le **réalisé uniquement pour les assets entièrement refermés** par la stratégie ;
+  - les limites d'attribution, en clair.
+- Une plus-value latente n'est jamais présentée comme un gain encaissé. Chaque fill n'est compté qu'une fois, et les règlements échoués sont exclus.
 
 ## 5. Séquence complète d'un ordre
 
@@ -117,7 +158,11 @@ Un principal de type `agent` ne peut techniquement pas recevoir le scope `admin`
 | 202 | issue **incertaine** (`unknown`) ou traitement en cours | **ne pas** renvoyer avec un autre `client_order_id` ; suivre l'état |
 | 409 `idempotence_conflict` | même `client_order_id`, contenu différent | corriger : un `client_order_id` = un seul contenu |
 | 422 | refus métier : `limite_depassee`, `fonds_insuffisants`, `allowance_insuffisante`, `position_insuffisante`, `prix_invalide`, `quantite_invalide`, `discovery_expiree`, `asset_non_decouvert` | ne pas réessayer à l'identique ; une nouvelle décision corrigée prend un nouveau `client_order_id` |
-| 403 `marche_non_autorise` | hors whitelist | ne pas réessayer |
+| 403 `marche_non_autorise` | hors whitelist (politique en mode whitelist uniquement ; sans objet avec `all_eligible`) | ne pas réessayer |
+| 409 `etat_incompatible` + `details.blocking_order_uuid` | un ordre de la même décision est `submitting` ou `unknown` | attendre sa réconciliation ; ne pas contourner avec un nouvel identifiant |
+| 409 `vue_ordres_incomplete` | ordres ouverts du compte non vérifiables en totalité : rien n'a été envoyé | ne pas réessayer avant que `/v1/balance` indique une vue complète |
+| 422 `operation_non_supportee` | lecture non prise en charge pour ce type de compte : rien n'a été envoyé | signaler à l'administrateur |
+| 429 `rate_limited` + `details.rule = orders_per_minute` | anti-boucle technique (30 ordres validés par minute), rien n'a été envoyé | ralentir ; nouvelle tentative = nouveau `client_order_id` |
 | 423 `trading_suspendu` | mode `read_only`, pause, ou prérequis live absents | attendre l'administrateur |
 | 422 `decision_expiree` | `decision_valid_until` dépassé : l'ordre n'a été ni enregistré ni soumis | nouvelle décision, nouveau `client_order_id` |
 | 409 `marche_ferme` | marché fermé ou n'acceptant pas d'ordres | ne pas réessayer |
@@ -146,7 +191,9 @@ Principe : un `client_order_id` désigne **une seule** décision, avec **un seul
 | Erreur JSON **de DTrader** (`{"error":{"code":…,"request_id":…}}`) en `4xx`, `502 upstream_indisponible` ou `503 donnees_perimees` | **non** | refus définitif pour ce `client_order_id`, confirmable par `GET …/by-client-order-id/{id}` (état `rejected` ou `404`). Pour retenter la même décision après correction ou attente, prendre un **nouveau** `client_order_id`. |
 | `429 rate_limited` | **non** | attendre le délai indiqué, puis vérifier `GET …/by-client-order-id/{id}` : `404` ⇒ renvoyer le même corps ; refus enregistré ⇒ nouveau `client_order_id` |
 
-- **Ne jamais** générer un nouveau `client_order_id` tant que l'issue d'une décision est **inconnue** : aucune réponse, réponse non JSON, `202`, `500`, ou état `received`/`validated`/`submitting`/`unknown`.
+- **Ne jamais** générer un nouveau `client_order_id` tant que l'issue d'une décision est **inconnue** : aucune réponse, réponse non JSON, `202`, `500`, ou état `received`/`validated`/`submitting`/`unknown`. DTrader l'impose aussi : tant qu'un ordre d'un même `decision_id` est `submitting` ou `unknown`, tout nouvel ordre de cette décision est refusé en `409 etat_incompatible`, avec `details.blocking_order_uuid`, et `retryable: true` une fois la réconciliation faite.
+- `409 vue_ordres_incomplete` : les ordres ouverts du compte ne sont pas vérifiables en totalité. Soumission refusée, rien n'a été envoyé.
+- `422 operation_non_supportee` : lecture non prise en charge pour ce type de compte. Rien n'a été envoyé.
 - Seul un corps JSON portant `error.code` **et** `request_id` émane de DTrader. Un code HTTP seul ne prouve pas qu'aucun ordre n'a été soumis.
 - Un ordre `unknown` peut devenir `open`, `filled`… ou être clos par l'administrateur après vérification par hash.
 - Lectures (`GET`) : réessayer avec un délai croissant si `retryable: true` (429, 502, 503).
@@ -190,4 +237,5 @@ Alerte de prix « 15 points » : variation **absolue** de 0.15 du midpoint (par 
 - `GET /v1/status` → `mode` (`read_only`, `paper` ou `live`).
 - En paper, toutes les réponses portent `simulated: true` et `account_kind: "paper"` ; la monnaie est `pUSD (fictif)`.
 - `/v1/balance` ne renvoie **jamais** de solde inventé : sans wallet configuré, le live répond `status: "unavailable"` avec des valeurs `null`.
-- Le passage en live est une décision de l'administrateur (`docs/activation-live.md`). Instinct ne peut ni l'activer, ni relever ses limites.
+- Le passage en live est une décision de l'administrateur (`docs/activation-live.md`). Instinct ne peut ni l'activer, ni modifier la politique.
+- Chaque réponse HTTP est un JSON explicite avec `request_id`. Un ordre porte `order.order_uuid`, `client_order_id` et l'état **connu** au moment de la réponse. Les issues asynchrones se suivent par identifiant (`GET /v1/order/…`), par `GET /v1/events` ou par callback si configuré : aucun événement n'est renvoyé sur une connexion HTTP déjà fermée.

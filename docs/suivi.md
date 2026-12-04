@@ -88,6 +88,37 @@ L'activation du signer est confirmée par l'utilisateur :
   - Soumission refusée si la vue est incomplète ou illisible.
   - `UserInputError` est normalisée en `operation_non_supportee`.
 
+## Politique finale et préparation du trading autonome (2026-12-04)
+
+Instructions de l'utilisateur :
+- déclaration FI (résidence, localisation, éligibilité) ;
+- autonomie complète d'Instinct sur le capital déjà présent, perte totale acceptée ;
+- tous marchés éligibles, stratégies dynamiques ;
+- aucun plafond métier personnalisé, aucune réserve, aucun stop-loss automatique ;
+- protections techniques conservées.
+
+Fait :
+- **Schéma de risque v2** : `"disabled"` explicite, `all_eligible`, `dynamic`, section `technical`. Les versions v1 sont lues et converties.
+- **Préréglage** `admin.js policy autonome --confirm APPLIQUER-POLITIQUE-AUTONOME` : versionné, journalisé, notifié.
+- **Registre de stratégies** borné à 500 (migration 0004).
+- **Suspension agent** distincte de la pause administrateur, avec `POST /v1/resume` (agent).
+- **Nouvelles routes** :
+  - `POST /v1/cancel-own` ;
+  - `GET /v1/strategies`, avec ses limites d'attribution.
+- **Positions** : provenance `hors_dtrader`, `dtrader` ou `mixte`.
+- **Décision incertaine** : refus d'un nouvel ordre pour la même décision tant qu'un ordre est `submitting` ou `unknown`.
+- **Statut** : éligibilité présentée comme une déclaration ; résumé de la politique.
+
+Protections techniques conservées et documentées :
+- fraîcheur du carnet : 60 s ;
+- anti-boucle : 30 ordres validés par minute ;
+- débit HTTP : 120 requêtes par minute et par token ;
+- vue complète des ordres ouverts ;
+- cash réel, frais, inventaire et réservations ;
+- LIMIT, tick et taille minimale ;
+- provenance, marché ouvert ;
+- barrière live.
+
 ## Mise à jour au réveil (NON exécutée en production)
 
 Le `deploy.sh` en production (cfbb359) est l'ancienne version : on récupère d'abord le commit, pour que la **nouvelle** version du script s'exécute dès le départ. La sauvegarde est configurée avant la migration 0003 (ajout d'une colonne avec valeur par défaut, compatible avec l'ancien code en cas de retour arrière).

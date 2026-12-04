@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { signCallback } from "../../src/security/hmac.js";
-import { RiskConfigSchema } from "../../src/risk/config.js";
+import { RiskConfigSchema, summarizePolicy } from "../../src/risk/config.js";
 // @ts-expect-error -- exemple JavaScript autonome destiné à Instinct (sans déclarations de types)
 import { verifyDtraderCallback } from "../../examples/verify-callback.mjs";
 
@@ -19,10 +19,12 @@ describe("exemples fournis à Instinct et à l'administrateur", () => {
     expect(verifyDtraderCallback({ secret, headers, rawBody: body, seen: new Set(), nowSeconds: ts + 301 }).reason).toBe("stale");
   });
 
-  it("risk-config.example.json est valide une fois les valeurs <…> remplacées", () => {
+  it("risk-config.example.json (schéma v2) est valide et correspond à la politique autonome", () => {
     const raw = readFileSync(new URL("../../examples/risk-config.example.json", import.meta.url), "utf8");
-    expect(raw).toContain("<");
-    const filled = JSON.parse(raw.replace(/<[^>]+>/g, "exemple_1"));
-    expect(RiskConfigSchema.safeParse(filled).success).toBe(true);
+    const parsed = RiskConfigSchema.safeParse(JSON.parse(raw));
+    expect(parsed.success).toBe(true);
+    expect(summarizePolicy(parsed.data!).text).toBe(
+      "Tous marchés éligibles ; stratégies dynamiques ; totalité du capital disponible ; pas de plafond métier personnalisé ; pas de stop-loss automatique."
+    );
   });
 });

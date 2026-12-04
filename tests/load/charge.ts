@@ -181,18 +181,18 @@ async function startApi(rateLimit: number): Promise<{ app: FastifyInstance; base
 // Scénario paper : cash 500, limites larges pour mesurer le moteur et non les plafonds de cadence.
 const base0 = (await getActiveRiskConfig(apiDb)).config;
 const rc = structuredClone(base0);
-rc.allowed_strategies = ["test_strategy"];
-rc.whitelist = { market_ids: ["500"], event_ids: [] };
+rc.strategies = { mode: "registry", allowed: ["test_strategy"] };
+rc.markets = { mode: "whitelist", market_ids: ["500"], event_ids: [] };
 Object.assign(rc.limits, {
   max_order_notional: "50",
   max_market_exposure: "10000",
   max_event_exposure: "10000",
   max_total_exposure: "10000",
-  max_open_orders: 1000, // bornes maximales du schéma de risque
-  max_orders_per_minute: 600,
-  max_orders_per_day: 100000,
-  max_daily_loss: null
+  max_open_orders: "disabled",
+  max_orders_per_day: "disabled",
+  max_daily_loss: "disabled"
 });
+rc.technical.max_orders_per_minute = 600; // borne maximale du schéma : mesurer le moteur, pas l'anti-boucle
 await saveRiskConfig(apiDb, rc, "load", "config de charge (base de test isolée)");
 await setMode(apiDb, "paper", "load");
 await apiDb.query(`INSERT INTO accounts (id, mode) VALUES ('paper:default','paper') ON CONFLICT DO NOTHING`);

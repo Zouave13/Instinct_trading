@@ -14,6 +14,8 @@ import { UncertainSubmissionError } from "../polymarket/port.js";
 import type { NormalizedMarket, OrderBookSnapshot, UpstreamOrder } from "../polymarket/types.js";
 import { getActiveRiskConfig } from "../risk/config.js";
 import { evaluateRisk } from "../risk/engine.js";
+import type { RiskResult } from "../risk/engine.js";
+import { registerStrategy } from "./strategies.js";
 import type { Principal } from "../security/principals.js";
 import { audit } from "../security/principals.js";
 import {
@@ -162,7 +164,21 @@ export class OrderService {
     if (input.decision_valid_until && Date.parse(input.decision_valid_until) <= Date.now()) {
       throw new DTraderError("decision_expiree", `Décision expirée depuis ${new Date(input.decision_valid_until).toISOString()} : ordre non soumis`);
     }
-    if (sys.paused) throw new DTraderError("trading_suspendu", `Trading en pause${sys.pausedReason ? ` : ${sys.pausedReason}` : ""}`);
+    if (sys.paused) throw new DTraderError("trading_suspendu", `Trading en pause (administrateur)${sys.pausedReason ? ` : ${sys.pausedReason}` : ""}`);
+    // Une opération dont l'issue est inconnue ne se contourne pas avec un nouvel identifiant : tant qu'un ordre de la
+    // MÊME décision est incertain (soumission en cours ou issue inconnue), aucun nouvel ordre pour cette décision.
+    const pendingSame = await this.db.query<{ id: string; client_order_id: string; state: string }>(
+      `SELECT id, client_order_id, state FROM orders WHERE account_id = $1 AND decision_id = $2 AND state IN ('submitting','unknown') LIMIT 1`,
+      [accountId, input.decision_id]
+    );
+    if (pendingSame.rows[0]) {
+      const p = pendingSame.rows[0];
+      throw new DTraderError("etat_incompatible", "Un ordre de cette décision a une issue inconnue ou en cours : attendre sa réconciliation (aucun nouvel identifiant pour la contourner)", {
+        retryable: true,
+        details: { blocking_order_uuid: p.id, blocking_client_order_id: p.client_order_id, blocking_state: p.state, decision_id: input.decision_id }
+      });
+    }
+    if (sys.agentSuspended) throw new DTraderError("trading_suspendu", `Trading suspendu par l'agent${sys.agentSuspendedReason ? ` : ${sys.agentSuspendedReason}` : ""}`);
 
     // 2) Persistance de l'intention (état received). Un seul gagnant en cas de requêtes concurrentes.
     const intent = await withTransaction(this.db, async (c) => {
@@ -320,7 +336,7 @@ export class OrderService {
     }
 
     const cfg = await getActiveRiskConfig(this.db);
-    const metrics = bookMetrics(book, cfg.config.limits.max_book_age_seconds);
+    const metrics = bookMetrics(book, cfg.config.technical.max_book_age_seconds);
     const depth = [...book.bids.slice(0, 5), ...book.asks.slice(0, 5)].reduce((acc, l) => acc.plus(new D(l.price).mul(l.size)), new D(0));
 
     const result = await withTransaction(this.db, async (c): Promise<Validated | { rejected: DTraderError }> => {
@@ -335,7 +351,7 @@ export class OrderService {
       const exposure = await collectExposure(c, row.account_id);
       if (mode === "live") await addExternalOpenOrders(c, exposure, walletOpenOrders);
       const loss = await dailyLoss(c, row.account_id, this.deps.timezone);
-      const risk = evaluateRisk({
+      let risk: RiskResult = evaluateRisk({
         config: cfg.config,
         side: input.side,
         marketId: input.market_id,
@@ -358,6 +374,8 @@ export class OrderService {
         },
         secondsToEnd
       });
+      // Stratégie : enregistrée pour l'attribution ; en mode dynamique, refus seulement si le registre borné est plein.
+      if (risk.ok) risk = (await registerStrategy(c, cfg.config, input.strategy_id, row.principal_id ?? actor.principal.id)) ?? risk;
       if (!risk.ok) {
         // Le rejet et l'événement risk.triggered sont COMMITÉS (pas de rollback), puis l'erreur est levée hors transaction.
         await this.deps.notifier.emit(c, "risk.triggered", { rule: risk.rule, code: risk.code, message: risk.message, details: risk.details ?? {}, order_uuid: row.id, client_order_id: row.client_order_id, config_version: cfg.version }, `risk:${row.id}`);
@@ -596,6 +614,31 @@ export class OrderService {
   }
 
   /** Annule tous les ordres actifs du compte courant. Ne liquide AUCUNE position. */
+  /**
+   * Annulation groupée du PÉRIMÈTRE de l'appelant : ordres actifs enregistrés par DTrader pour le mode courant ET créés
+   * par ce principal, annulés un par un. Ni les ordres d'un autre principal (Telegram, administrateur), ni ceux passés
+   * hors DTrader. Aucune position n'est liquidée.
+   */
+  async cancelOwn(actor: Actor) {
+    const sys = await getSystemState(this.db);
+    const accountMode = sys.mode === "live" ? "live" : "paper";
+    await audit(this.db, { principalId: actor.principal.id, actor: actor.label, action: "order.cancel_own", requestId: actor.requestId });
+    const { rows } = await this.db.query<OrderRow>(
+      `SELECT * FROM orders WHERE mode = $1 AND principal_id = $2 AND state IN ('unknown','open','partially_filled','submitting') ORDER BY created_at`,
+      [accountMode, actor.principal.id]
+    );
+    const results: { order_uuid: string; client_order_id: string; result: string; state: string }[] = [];
+    for (const r of rows) {
+      try {
+        const out = await this.cancel(actor, { order_id: r.id });
+        results.push({ order_uuid: r.id, client_order_id: r.client_order_id, result: out.cancel, state: out.order.state });
+      } catch (err) {
+        results.push({ order_uuid: r.id, client_order_id: r.client_order_id, result: err instanceof DTraderError ? err.code : "erreur_interne", state: r.state });
+      }
+    }
+    return { scope: "own_orders", principal: actor.label, mode: accountMode, attempted: rows.length, results };
+  }
+
   async cancelAll(actor: Actor) {
     const sys = await getSystemState(this.db);
     await audit(this.db, { principalId: actor.principal.id, actor: actor.label, action: "order.cancel_all", requestId: actor.requestId });

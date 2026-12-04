@@ -2,7 +2,7 @@ import { DTraderError } from "../domain/errors.js";
 import { D, isDecimalString } from "../domain/decimal.js";
 import type { Db } from "../persistence/db.js";
 import { lockKey, withTransaction } from "../persistence/db.js";
-import { getSystemState, setMode, setPaused } from "../persistence/system-state.js";
+import { getSystemState, setAgentSuspended, setMode, setPaused } from "../persistence/system-state.js";
 import type { TradingMode } from "../persistence/system-state.js";
 import type { TradingPort } from "../polymarket/port.js";
 import { getActiveRiskConfig, RiskConfigSchema, saveRiskConfig } from "../risk/config.js";
@@ -47,26 +47,63 @@ export class AdminService {
     return getSystemState(this.deps.db);
   }
 
+  /**
+   * Pause. Administrateur (Telegram, CLI, opérateur) : pause ADMINISTRATEUR, levée uniquement par un administrateur.
+   * Agent (Instinct) : SUSPENSION AGENT protectrice, que l'agent peut lever lui-même (agentResume) ; elle ne touche
+   * jamais à une pause administrateur. Dans les deux cas, aucun ordre n'est annulé et aucune position n'est liquidée.
+   */
   async pause(actor: Actor, reason: string | null) {
-    // pause : scope cancel suffit (mesure de sécurité) ; resume : admin.
     if (!hasScope(actor.principal, "cancel") && !hasScope(actor.principal, "admin")) throw new DTraderError("acces_interdit", "Scope cancel ou admin requis");
+    const why = reason ? reason.slice(0, 200) : null;
+    if (actor.principal.kind === "agent") {
+      await withTransaction(this.deps.db, async (c) => {
+        await setAgentSuspended(c, true, why ?? "suspension protectrice (agent)", actor.label);
+        await audit(c, { principalId: actor.principal.id, actor: actor.label, action: "system.agent_suspend", requestId: actor.requestId, details: { reason: why } });
+        await this.deps.notifier.emit(c, "risk.triggered", { rule: "agent_suspension", message: "Trading suspendu par l'agent", by: actor.label, reason: why }, null);
+        await this.deps.notifier.telegram(c, `SUSPENSION demandée par l'agent ${actor.label}${why ? ` : ${why}` : ""}. Aucun ordre annulé. L'agent peut la lever ; /resume (administrateur) aussi.`, null, { priority: "alerte" });
+      });
+      return getSystemState(this.deps.db);
+    }
     await withTransaction(this.deps.db, async (c) => {
-      await setPaused(c, true, reason ?? "pause manuelle", actor.label);
-      await audit(c, { principalId: actor.principal.id, actor: actor.label, action: "system.pause", requestId: actor.requestId, details: { reason } });
-      await this.deps.notifier.emit(c, "risk.triggered", { rule: "manual_pause", message: "Trading mis en pause", by: actor.label, reason }, null);
-      await this.deps.notifier.telegram(c, `PAUSE activée par ${actor.label}${reason ? ` : ${reason}` : ""}. Les ordres ouverts ne sont PAS annulés (utiliser /cancel_all).`, null, { priority: "alerte" });
+      await setPaused(c, true, why ?? "pause manuelle", actor.label);
+      await audit(c, { principalId: actor.principal.id, actor: actor.label, action: "system.pause", requestId: actor.requestId, details: { reason: why } });
+      await this.deps.notifier.emit(c, "risk.triggered", { rule: "manual_pause", message: "Trading mis en pause par l'administrateur", by: actor.label, reason: why }, null);
+      await this.deps.notifier.telegram(c, `PAUSE activée par ${actor.label}${why ? ` : ${why}` : ""}. Les ordres ouverts ne sont PAS annulés (utiliser /cancel_all).`, null, { priority: "alerte" });
     });
     return getSystemState(this.deps.db);
   }
 
+  /** Reprise par l'administrateur : lève la pause administrateur ET une éventuelle suspension agent. */
   async resume(actor: Actor) {
     this.requireAdmin(actor);
     await withTransaction(this.deps.db, async (c) => {
       await setPaused(c, false, null, actor.label);
+      await setAgentSuspended(c, false, null, actor.label);
       await audit(c, { principalId: actor.principal.id, actor: actor.label, action: "system.resume", requestId: actor.requestId });
       await this.deps.notifier.telegram(c, `Reprise du trading par ${actor.label}.`, null, { priority: "alerte" });
     });
     return getSystemState(this.deps.db);
+  }
+
+  /** Reprise par l'agent : lève UNIQUEMENT sa suspension ; une pause administrateur reste active. */
+  async agentResume(actor: Actor) {
+    if (actor.principal.kind !== "agent") throw new DTraderError("acces_interdit", "Réservé à l'agent ; l'administrateur utilise la reprise administrateur");
+    if (!hasScope(actor.principal, "trade")) throw new DTraderError("acces_interdit", "Scope trade requis");
+    const before = await getSystemState(this.deps.db);
+    if (before.agentSuspended) {
+      await withTransaction(this.deps.db, async (c) => {
+        await setAgentSuspended(c, false, null, actor.label);
+        await audit(c, { principalId: actor.principal.id, actor: actor.label, action: "system.agent_resume", requestId: actor.requestId, details: { admin_pause_remains: before.paused } });
+        await this.deps.notifier.telegram(c, `Suspension levée par l'agent ${actor.label}.${before.paused ? " La pause ADMINISTRATEUR reste active." : ""}`, null, { priority: "alerte" });
+      });
+    }
+    const state = await getSystemState(this.deps.db);
+    return {
+      state,
+      agent_suspension_lifted: before.agentSuspended,
+      admin_pause_remains: state.paused,
+      note: state.paused ? "Pause administrateur active : seule une reprise administrateur la lève." : null
+    };
   }
 
   async getRiskConfig() {

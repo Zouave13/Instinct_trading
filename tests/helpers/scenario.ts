@@ -11,16 +11,16 @@ export const auth = (t: string) => ({ authorization: `Bearer ${t}` });
 export async function permissiveConfig(h: Harness, patch: (c: RiskConfig) => void = () => undefined): Promise<void> {
   const base = (await getActiveRiskConfig(h.db)).config;
   const c: RiskConfig = structuredClone(base);
-  c.allowed_strategies = ["test_strategy"];
-  c.whitelist = { market_ids: ["500"], event_ids: [] };
+  c.strategies = { mode: "registry", allowed: ["test_strategy"] };
+  c.markets = { mode: "whitelist", market_ids: ["500"], event_ids: [] };
   c.limits.max_order_notional = "50";
   c.limits.max_market_exposure = "100";
   c.limits.max_event_exposure = "100";
   c.limits.max_total_exposure = "200";
   c.limits.max_open_orders = 50;
-  c.limits.max_orders_per_minute = 100;
+  c.technical.max_orders_per_minute = 100;
   c.limits.max_orders_per_day = 1000;
-  c.limits.max_daily_loss = null;
+  c.limits.max_daily_loss = "disabled";
   patch(c);
   await saveRiskConfig(h.db, c, "test", "config de test");
 }

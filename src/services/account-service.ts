@@ -261,7 +261,30 @@ export class AccountService {
     // Enrichissement borné des identifiants manquants (market_id) depuis Gamma ; un échec n'empêche pas la lecture.
     const enrichment = await enrichPositionMeta(this.db, this.market, listing.positions, this.conditionCache);
     const meta = await loadAssetMeta(this.db, listing.positions.map((p) => p.asset_id), listing.positions.flatMap((p) => (p.condition_id ? [p.condition_id] : [])));
-    const all = listing.positions.map((p) => presentLivePosition(p, meta));
+    // Provenance : parts nettes acquises VIA DTrader sur ce compte (fills hors règlements échoués) et stratégies.
+    const dtr = await this.db.query<{ asset_id: string; net: string; strategies: string[] }>(
+      `SELECT asset_id, SUM(CASE WHEN side = 'buy' THEN filled_quantity ELSE -filled_quantity END)::text AS net, array_agg(DISTINCT strategy_id) AS strategies
+         FROM orders WHERE account_id = $1 AND filled_quantity > 0 GROUP BY asset_id`,
+      [acc.id]
+    );
+    const dtrMap = new Map(dtr.rows.map((r) => [r.asset_id, r]));
+    const all = listing.positions.map((p) => {
+      const v = presentLivePosition(p, meta);
+      const d = dtrMap.get(p.asset_id);
+      const net = d ? new D(d.net) : new D(0);
+      const size = /^-?\d+(\.\d+)?$/.test(p.size) ? new D(p.size) : null;
+      const provenance = !d || net.lte(0) ? "hors_dtrader" : size !== null && net.gte(size) ? "dtrader" : "mixte";
+      return {
+        ...v,
+        provenance,
+        dtrader_net_shares: d ? net.toFixed() : "0",
+        strategies: d?.strategies ?? [],
+        attribution_note:
+          provenance === "hors_dtrader" ? "position acquise hors DTrader : gérable, non attribuée à une stratégie"
+          : provenance === "mixte" ? "position en partie acquise hors DTrader : attribution partielle"
+          : (d?.strategies.length ?? 0) > 1 ? "position partagée entre plusieurs stratégies" : null
+      };
+    });
     const selected = all.filter((p) => inView(view, p.category));
     const { page, next_cursor } = paginate(selected, offset, limit, view);
     return {
@@ -323,6 +346,77 @@ export class AccountService {
       as_of: new Date().toISOString(),
       orders: page.map(presentOrder),
       next_cursor: rows.length > opts.limit && last ? encodeCursor({ t: last.created_at.toISOString(), id: last.id }) : null
+    };
+  }
+
+  /**
+   * Attribution par stratégie, depuis le journal DTrader (ordres et fills hors règlements échoués, comptés une fois
+   * chacun). Ce sont des FLUX (achats, ventes, frais), pas un gain : le P&L réalisé n'est calculé que pour les
+   * assets entièrement refermés par la stratégie ; le latent se lit sur les positions (prix publiés).
+   */
+  async strategies(sel: AccountSelector) {
+    const acc = await this.resolveAccount(sel);
+    if (!acc.id) return { account_id: null, simulated: acc.kind === "paper", strategies: [], attribution_limits: [] };
+    const { rows } = await this.db.query<{
+      strategy_id: string; orders: number; active: number; filled: number; partial: number; rejected: number; cancelled_unfilled: number; unknown: number;
+      bought_shares: string; bought_cost: string; sold_shares: string; sold_proceeds: string; fees: string; reserved_cash: string; last_order_at: Date;
+    }>(
+      `SELECT strategy_id, COUNT(*)::int AS orders,
+              COUNT(*) FILTER (WHERE state IN ('validated','submitting','unknown','open','partially_filled'))::int AS active,
+              COUNT(*) FILTER (WHERE state = 'filled')::int AS filled,
+              COUNT(*) FILTER (WHERE filled_quantity > 0 AND filled_quantity < quantity)::int AS partial,
+              COUNT(*) FILTER (WHERE state = 'rejected')::int AS rejected,
+              COUNT(*) FILTER (WHERE state IN ('cancelled','expired') AND filled_quantity = 0)::int AS cancelled_unfilled,
+              COUNT(*) FILTER (WHERE state = 'unknown')::int AS unknown,
+              COALESCE(SUM(filled_quantity) FILTER (WHERE side = 'buy'), 0)::text AS bought_shares,
+              COALESCE(SUM(filled_notional) FILTER (WHERE side = 'buy'), 0)::text AS bought_cost,
+              COALESCE(SUM(filled_quantity) FILTER (WHERE side = 'sell'), 0)::text AS sold_shares,
+              COALESCE(SUM(filled_notional) FILTER (WHERE side = 'sell'), 0)::text AS sold_proceeds,
+              COALESCE(SUM(fees_paid), 0)::text AS fees,
+              COALESCE(SUM(reserved_cash), 0)::text AS reserved_cash,
+              MAX(created_at) AS last_order_at
+         FROM orders WHERE account_id = $1 GROUP BY strategy_id ORDER BY MAX(created_at) DESC LIMIT 500`,
+      [acc.id]
+    );
+    const perAsset = await this.db.query<{ strategy_id: string; asset_id: string; net_shares: string; cash_flow: string }>(
+      `SELECT strategy_id, asset_id,
+              SUM(CASE WHEN side = 'buy' THEN filled_quantity ELSE -filled_quantity END)::text AS net_shares,
+              (SUM(CASE WHEN side = 'sell' THEN filled_notional ELSE -filled_notional END) - SUM(fees_paid))::text AS cash_flow
+         FROM orders WHERE account_id = $1 AND filled_quantity > 0 GROUP BY strategy_id, asset_id`,
+      [acc.id]
+    );
+    const reg = await this.db.query<{ strategy_id: string; first_seen_at: Date; orders_count: number }>("SELECT strategy_id, first_seen_at, orders_count FROM strategy_registry");
+    const regMap = new Map(reg.rows.map((r) => [r.strategy_id, r]));
+    return {
+      account_id: acc.id,
+      simulated: acc.kind === "paper",
+      source: "dtrader_journal",
+      as_of: new Date().toISOString(),
+      strategies: rows.map((r) => {
+        const assets = perAsset.rows.filter((a) => a.strategy_id === r.strategy_id);
+        const closed = assets.filter((a) => new D(a.net_shares).isZero());
+        const oversold = assets.filter((a) => new D(a.net_shares).lt(0));
+        const open = assets.filter((a) => new D(a.net_shares).gt(0));
+        return {
+          strategy_id: r.strategy_id,
+          first_seen_at: regMap.get(r.strategy_id)?.first_seen_at.toISOString() ?? null,
+          last_order_at: r.last_order_at.toISOString(),
+          orders: { total: r.orders, active: r.active, filled: r.filled, partially_filled: r.partial, rejected: r.rejected, cancelled_or_expired_unfilled: r.cancelled_unfilled, unknown: r.unknown },
+          flows: { bought_shares: r.bought_shares, bought_cost: r.bought_cost, sold_shares: r.sold_shares, sold_proceeds: r.sold_proceeds, fees: r.fees, reserved_cash_open_orders: r.reserved_cash },
+          realized_pnl_closed_assets: closed.length ? closed.reduce((x, a) => x.plus(a.cash_flow), new D(0)).toFixed() : null,
+          closed_assets: closed.length,
+          open_assets: open.length,
+          net_cost_open_assets: open.length ? open.reduce((x, a) => x.minus(a.cash_flow), new D(0)).toFixed() : null,
+          sold_without_own_buys_assets: oversold.length
+        };
+      }),
+      attribution_limits: [
+        "Réalisé calculé uniquement pour les assets entièrement refermés par la stratégie (achats = ventes) : frais inclus ; aucune plus-value latente n'y figure.",
+        "Positions ouvertes : coût net seulement ; la valeur et le P&L latent se lisent sur GET /v1/positions (prix publiés par Polymarket).",
+        "Ventes de parts non achetées par la stratégie (positions préexistantes ou d'une autre stratégie) : non attribuables, signalées (sold_without_own_buys_assets).",
+        "Marchés résolus : DTrader n'effectue aucun redeem ; une position conservée jusqu'à la résolution reste « ouverte » dans ce journal.",
+        "Ordres et positions passés hors DTrader : absents de ce journal."
+      ]
     };
   }
 

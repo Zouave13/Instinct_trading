@@ -1,25 +1,25 @@
 {
-  "allowed_strategies": ["<identifiant de stratégie fourni par l'utilisateur>"],
-  "whitelist": {
-    "market_ids": ["<market_id autorisé>"],
-    "event_ids": []
-  },
+  "schema_version": 2,
+  "markets": { "mode": "all_eligible" },
+  "strategies": { "mode": "dynamic", "max_registered": 500 },
   "correlated_groups": [],
   "limits": {
-    "max_order_notional": "5",
-    "max_market_exposure": "10",
-    "max_event_exposure": "20",
-    "max_group_exposure": "20",
-    "max_total_exposure": "50",
-    "max_open_orders": 5,
-    "max_daily_loss": "10",
+    "max_order_notional": "disabled",
+    "max_market_exposure": "disabled",
+    "max_event_exposure": "disabled",
+    "max_group_exposure": "disabled",
+    "max_total_exposure": "disabled",
+    "max_open_orders": "disabled",
+    "max_orders_per_day": "disabled",
+    "max_daily_loss": "disabled",
     "min_cash_reserve": "0",
-    "max_spread": "0.05",
-    "min_depth_notional": "0",
+    "max_spread": "disabled",
+    "min_depth_notional": "disabled",
+    "min_seconds_to_end": "disabled"
+  },
+  "technical": {
     "max_book_age_seconds": 60,
-    "min_seconds_to_end": 3600,
-    "max_orders_per_minute": 3,
-    "max_orders_per_day": 30
+    "max_orders_per_minute": 30
   },
   "price_alert": {
     "threshold": "0.15",

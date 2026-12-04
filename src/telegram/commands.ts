@@ -9,6 +9,7 @@ import { formatOrderNotification, presentOrder } from "../services/ledger.js";
 import type { Actor, PlaceOrderInput } from "../services/order-service.js";
 import { PlaceOrderSchema } from "../services/order-service.js";
 import type { Services } from "../services/services.js";
+import { summarizePolicy } from "../risk/config.js";
 import { buildReport } from "../workers/report.js";
 import { fmtNum, untrusted } from "./format.js";
 
@@ -62,6 +63,7 @@ export const BOT_COMMANDS: { command: string; description: string }[] = [
   { command: "help", description: "Aide et syntaxe des commandes" },
   { command: "status", description: "Mode, pause, signer, santé des composants" },
   { command: "balance", description: "Solde (cash, réservé, disponible)" },
+  { command: "strategies", description: "Résultats par stratégie (journal DTrader)" },
   { command: "positions", description: "Positions : /positions [ouvertes|resolues|a_reclamer|toutes] [page]" },
   { command: "orders", description: "Ordres : /orders [active] [page]" },
   { command: "track", description: "Suivi d'un ordre : /track id" },
@@ -84,6 +86,7 @@ export const HELP = [
   "DTrader - commandes (format strict) :",
   "/status - état, mode, santé",
   "/balance [paper|live] - solde",
+  "/strategies [live|paper] - attribution par stratégie (flux, réalisé des assets refermés)",
   "/positions [live|paper] [ouvertes|resolues|a_reclamer|toutes] [page] - positions (ouvertes par défaut, 8 par page)",
   "/orders [active] [page] - ordres (10 par page) avec leur client_order_id",
   "/track <client_order_id|order_uuid|order_id> - détail et suivi d'un ordre",
@@ -201,6 +204,15 @@ export class TelegramCommands {
       }
       case "positions":
         return this.positions(args);
+      case "strategies": {
+        const r = await s.accounts.strategies(this.accountArg(args));
+        if (r.strategies.length === 0) return `${r.simulated ? "[PAPER] " : "[COMPTE RÉEL] "}Aucune stratégie dans le journal DTrader.`;
+        const lines = r.strategies.slice(0, 15).map((x) =>
+          `- ${untrusted(x.strategy_id, 40)} : ${x.orders.total} ordre(s) (${x.orders.active} actif(s), ${x.orders.filled} exécuté(s), ${x.orders.partially_filled} partiel(s), ${x.orders.rejected} rejeté(s)${x.orders.unknown ? `, ${x.orders.unknown} INCERTAIN(S)` : ""})\n` +
+          `  achats ${x.flows.bought_cost} $ | ventes ${x.flows.sold_proceeds} $ | frais ${x.flows.fees} $ | réalisé (assets refermés) ${x.realized_pnl_closed_assets ?? "n/d"} $ | assets ouverts ${x.open_assets}`
+        );
+        return [`${r.simulated ? "[PAPER] " : "[COMPTE RÉEL] "}Stratégies (journal DTrader, flux et non gains latents) :`, ...lines, "Latent : /positions. Limites d'attribution : GET /v1/strategies."].join("\n");
+      }
       case "orders": {
         const parts = args.split(/\s+/).filter(Boolean);
         const active = parts.includes("active");
@@ -310,14 +322,14 @@ export class TelegramCommands {
         return this.createPending(m, { type: "cancel_all" }, "Annuler TOUS les ordres actifs du mode courant (aucune position ne sera liquidée).");
       case "risk": {
         const c = await s.admin.getRiskConfig();
+        const p = summarizePolicy(c.config);
         const l = c.config.limits;
         return [
-          `Config risque v${c.version} (par ${c.created_by})`,
-          `Stratégies autorisées : ${c.config.allowed_strategies.join(", ") || "(aucune)"}`,
-          `Whitelist marchés : ${c.config.whitelist.market_ids.length} | événements : ${c.config.whitelist.event_ids.length}`,
-          `Max/ordre ${fmtNum(l.max_order_notional)} | marché ${fmtNum(l.max_market_exposure)} | événement ${fmtNum(l.max_event_exposure)} | total ${fmtNum(l.max_total_exposure)}`,
-          `Ordres actifs max ${fmtNum(l.max_open_orders === null ? null : String(l.max_open_orders))} | perte jour max ${fmtNum(l.max_daily_loss)} | réserve ${l.min_cash_reserve}`,
-          `Spread max ${fmtNum(l.max_spread)} | carnet max ${l.max_book_age_seconds}s | fin min ${l.min_seconds_to_end}s`,
+          `Politique v${c.version} (par ${c.created_by}, ${c.created_at.slice(0, 10)})${c.comment ? ` : ${untrusted(c.comment, 120)}` : ""}`,
+          p.text,
+          `Plafonds métier actifs : ${p.business_limits_active.length ? p.business_limits_active.join(", ") : "aucun"}`,
+          `Réserve de cash : ${l.min_cash_reserve === "0" ? "aucune (frais et engagements existants toujours déduits)" : l.min_cash_reserve}`,
+          p.technical_note,
           `Alerte prix : ${c.config.price_alert.threshold} sur ${c.config.price_alert.window_seconds}s (cooldown ${c.config.price_alert.cooldown_seconds}s)`
         ].join("\n");
       }

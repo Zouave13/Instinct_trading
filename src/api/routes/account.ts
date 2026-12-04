@@ -50,6 +50,11 @@ export function registerAccountRoutes(app: FastifyInstance, deps: AppDeps): void
     const q = parseInput(PositionsQuery, req.query, "paramètres");
     return { ...(await s.accounts.positions(q.account, { view: q.view, limit: q.limit, ...(q.cursor ? { cursor: q.cursor } : {}) })), request_id: String(req.id) };
   });
+  app.get("/strategies", async (req) => {
+    requireScope(req, "read");
+    const q = parseInput(AccountQuery, req.query, "paramètres");
+    return { ...(await s.accounts.strategies(q.account)), request_id: String(req.id) };
+  });
   app.get("/orders", async (req) => {
     requireScope(req, "read");
     const q = parseInput(ListQuery, req.query, "paramètres");

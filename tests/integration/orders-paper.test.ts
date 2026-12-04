@@ -100,7 +100,7 @@ describe("ordres paper : idempotence, provenance, risque", () => {
     expect(r.json().error.details.rule).toBe("strategy_not_allowed");
     r = await post(orderBody(ref, { quantity: "200", limit_price: "0.40" }));
     expect(r.json().error.details.rule).toBe("max_order_notional");
-    await permissiveConfig(h, (c) => (c.whitelist.market_ids = []));
+    await permissiveConfig(h, (c) => (c.markets = { mode: "whitelist", market_ids: [], event_ids: [] }));
     r = await post(orderBody(ref));
     expect(r.json().error.code).toBe("marche_non_autorise");
     await permissiveConfig(h, (c) => {

@@ -7,7 +7,7 @@ Le live n'est **jamais** activé automatiquement, ni par la CI, ni par le déplo
 
 Si un seul élément manque, `POST /v1/admin/mode {"mode":"live"}` répond `423 trading_suspendu` avec la liste des raisons.
 
-> État au 2026-12-03 : **aucun ordre live n'a jamais été passé** par DTrader. Le premier ordre réel doit être **manuel**, minimal et surveillé (§4).
+> État au 2026-12-04 : **aucun ordre live n'a jamais été passé** par DTrader. Aucun ordre de démonstration n'est créé ; le premier ordre réel est la première décision concrète d'Instinct ou de l'utilisateur, suivie de près (§4).
 
 ## 1. Prérequis vérifiés par le code (`GET /v1/admin/live-gate`)
 
@@ -27,44 +27,29 @@ Si un seul élément manque, `POST /v1/admin/mode {"mode":"live"}` répond `423 
 dtr docker compose exec -T api node dist/cli/admin.js live-gate
 ```
 
-## 2. Checklist humaine (non vérifiable par le code)
+## 2. Checklist (compte Zouave13, politique du 2026-12-04)
 
-- [ ] Conditions de Polymarket relues pour le pays de résidence. Aucun contournement (VPN, proxy, déplacement du serveur).
-- [ ] Localisation réelle du serveur confirmée (préflight, console Hetzner).
-- [ ] Session key autorisée avec le scope **CLOB uniquement**. Clé du propriétaire **hors** du serveur.
-- [ ] Wallet approvisionné avec un montant que l'utilisateur accepte de perdre entièrement pendant la période d'essai.
-- [ ] Configuration de risque relue (`GET /v1/admin/risk-config`) :
-  - whitelist restreinte ;
-  - `max_order_notional` faible (par exemple 1 à 5 pUSD) ;
-  - `max_total_exposure` et `max_daily_loss` bas ;
-  - `max_orders_per_minute` / `per_day` bas ;
-  - stratégies autorisées explicitement fournies par l'utilisateur.
-- [ ] Telegram opérationnel : `/status` répond ; alertes reçues dans `TELEGRAM_ALERT_CHAT_ID`.
-- [ ] Sauvegarde chiffrée récente **et** test de restauration réussi.
-- [ ] Supervision externe active (`/health/live`, `/health/worker`).
-- [ ] Procédures connues : `/pause`, `/cancel_all`, révocation de la session key (`docs/runbooks.md`).
-- [ ] Instinct a réussi le test de connexion (jalon 1) et connaît les règles de retry (`docs/instinct.md` §6).
+- [x] Déclaration de l'utilisateur : résidence FI, localisation FI, éligibilité attestée. Elle est enregistrée telle quelle (`ELIGIBILITY_DECLARED_COUNTRY=FI`, `ELIGIBILITY_ATTESTED=true`) et présentée comme une **déclaration**, non vérifiée par DTrader. Seule la localisation du serveur est contrôlée techniquement, par le geoblock Polymarket vu de son IP (Hetzner Helsinki).
+- [x] Signer : clé du propriétaire du Proxy Wallet sur le serveur (option A, `docs/compte-polymarket.md` §5.5), `owner_eoa`, type 1.
+- [ ] Politique active = politique de l'utilisateur (`admin.js policy show`) : « Tous marchés éligibles ; stratégies dynamiques ; totalité du capital disponible ; pas de plafond métier personnalisé ; pas de stop-loss automatique ». L'utilisateur accepte la perte totale du capital présent sur le compte. Aucun dépôt, emprunt ni approvisionnement automatique.
+- [ ] Telegram opérationnel : `/status` répond, alertes reçues.
+- [ ] Sauvegarde chiffrée récente ; copie hors serveur confirmée sur le Mac.
+- [ ] Procédures connues : `/pause` (pause administrateur), `/cancel_all` (tous les ordres DTrader actifs, jamais ceux passés hors DTrader), `/resume`.
+- [ ] Instinct connecté : `GET /v1/ping` et `POST /v1/connection-test` réussis avec son token. Il connaît les règles d'incertitude (`docs/instinct.md` §6).
 
-## 3. Activation
+## 3. Activation (une seule commande, en dernier)
 
-1. Sur le serveur, barrière live et pays de résidence déclaré. Le script valide la configuration puis recrée `api` et `worker` :
+Les prérequis (FI, politique, Instinct connecté) sont posés avant. L'activation lève la barrière d'environnement, puis passe le mode en live avec la confirmation obligatoire :
 
 ```bash
-sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-env.sh DTRADER_LIVE_ALLOWED=true ELIGIBILITY_DECLARED_COUNTRY=<code ISO> ELIGIBILITY_ATTESTED=true --apply
+sudo /opt/dtrader/Instinct_trading/deploy/scripts/set-env.sh DTRADER_LIVE_ALLOWED=true --apply && dtr docker compose exec -T api node dist/cli/admin.js mode live --confirm ACTIVER-LIVE
 ```
 
-2. Vérifier `live-gate` : `can_activate: true`, et lire les `warnings`.
-3. Activer, avec la confirmation obligatoire :
-
-```bash
-dtr docker compose exec -T api node dist/cli/admin.js mode live --confirm ACTIVER-LIVE
-```
-
-Depuis Telegram : `/mode live`, puis `/confirm <code>`. Les prérequis sont réévalués à chaque fois.
+Si un prérequis manque, la seconde commande répond `trading_suspendu` avec la liste des raisons, et rien n'est activé. Depuis Telegram, l'équivalent est `/mode live`, puis `/confirm <code>`. Les prérequis sont réévalués à chaque fois.
 
 ## 4. Premier ordre réel (suivi renforcé, aucun ordre de démonstration)
 
-DTrader ne crée **aucun** ordre pour « prouver » son fonctionnement. Le premier ordre réel est la première intention concrète, venant d'Instinct ou de vous, dans une stratégie autorisée et sous vos limites. Il est simplement suivi de près :
+DTrader ne crée **aucun** ordre pour « prouver » son fonctionnement. Le premier ordre réel est la première intention concrète, venant d'Instinct ou de vous, selon la politique active. Il est simplement suivi de près :
 
 1. Avant soumission : `GET /v1/market/{id}`, `GET /v1/price`. Vérifier tick, minimum, frais et `stale: false`.
 2. Après la réponse :
@@ -81,4 +66,4 @@ DTrader ne crée **aucun** ordre pour « prouver » son fonctionnement. Le premi
 
 - `/mode paper` ou `/mode read_only` (avec confirmation), ou `POST /v1/admin/mode`. Cette action **n'annule pas** les ordres ouverts : utiliser `/cancel_all` si nécessaire.
 - Pour une désactivation durable : `DTRADER_LIVE_ALLOWED=false` dans `.env`, puis recréer `api` et `worker`.
-- Pause sans changer de mode : `/pause`. Instinct peut aussi déclencher la pause avec `POST /v1/pause`, mais jamais la reprise.
+- Pause sans changer de mode : `/pause` (pause administrateur, levée seulement par `/resume`). Instinct peut demander une **suspension agent** (`POST /v1/pause`) et lever la sienne (`POST /v1/resume`), jamais une pause administrateur. Aucune pause n'annule d'ordre ni ne liquide de position.

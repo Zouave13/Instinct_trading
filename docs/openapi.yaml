@@ -360,6 +360,37 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "502": { $ref: "#/components/responses/UpstreamUnavailable" }
+  /v1/strategies:
+    get:
+      operationId: getStrategies
+      tags: [compte]
+      summary: Attribution par stratégie depuis le journal DTrader (flux, réalisé des assets refermés, limites d'attribution).
+      description: |
+        Flux par strategy_id (achats, ventes, frais, réservations) et nombre d'ordres par état (actifs, exécutés, partiels,
+        rejetés, non exécutés, incertains). `realized_pnl_closed_assets` n'existe que pour les assets entièrement refermés
+        par la stratégie ; aucune plus-value latente n'y figure (voir /v1/positions). `attribution_limits` liste les limites.
+      x-required-scope: read
+      parameters:
+        - $ref: "#/components/parameters/AccountSelector"
+      responses:
+        "200":
+          description: Stratégies.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account_id, simulated, strategies, attribution_limits, request_id]
+                properties:
+                  account_id: { type: [string, "null"] }
+                  simulated: { type: boolean }
+                  source: { type: string }
+                  as_of: { $ref: "#/components/schemas/NullableTimestamp" }
+                  strategies: { type: array, items: { type: object, additionalProperties: true } }
+                  attribution_limits: { type: array, items: { type: string } }
+                  request_id: { $ref: "#/components/schemas/RequestId" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/orders:
     get:
       operationId: listOrders
@@ -545,6 +576,31 @@ paths:
         "451": { $ref: "#/components/responses/Geoblocked" }
         "502": { $ref: "#/components/responses/UpstreamUnavailable" }
         "503": { $ref: "#/components/responses/StaleData" }
+  /v1/cancel-own:
+    post:
+      operationId: cancelOwnOrders
+      tags: [ordres]
+      summary: Annule les ordres DTrader actifs créés par l'appelant (mode courant), un par un.
+      description: Périmètre strict - ni les ordres d'un autre principal (Telegram, administrateur), ni ceux passés hors DTrader. Aucune position n'est liquidée.
+      x-required-scope: cancel
+      responses:
+        "200":
+          description: Résultat par ordre (confirmed, already_cancelled, requested, ou code d'erreur).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scope, mode, attempted, results, request_id]
+                properties:
+                  scope: { type: string, enum: [own_orders] }
+                  principal: { type: string }
+                  mode: { type: string, enum: [paper, live] }
+                  attempted: { type: integer }
+                  results: { type: array, items: { type: object, properties: { order_uuid: { type: string }, client_order_id: { type: string }, result: { type: string }, state: { type: string } } } }
+                  request_id: { $ref: "#/components/schemas/RequestId" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/cancel:
     post:
       operationId: cancelOrder
@@ -620,7 +676,10 @@ paths:
       operationId: pauseTrading
       tags: [ordres]
       summary: Pause protectrice (scope cancel) — bloque les nouveaux ordres, n'annule rien.
-      description: La reprise (`/v1/admin/resume`) est réservée à l'administrateur.
+      description: |
+        Appelée par un agent (Instinct) : SUSPENSION AGENT (`agentSuspended`), que l'agent peut lever avec `POST /v1/resume`.
+        Appelée par un opérateur : pause administrateur, levée uniquement par `/v1/admin/resume`. Aucun ordre n'est annulé,
+        aucune position n'est liquidée.
       x-required-scope: cancel
       requestBody:
         required: false
@@ -634,6 +693,29 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/StateEnvelope" }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/resume:
+    post:
+      operationId: agentResume
+      tags: [ordres]
+      summary: L'agent lève SA suspension (scope trade, principal agent). Une pause administrateur reste active.
+      x-required-scope: trade
+      responses:
+        "200":
+          description: État après la demande.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state, agent_suspension_lifted, admin_pause_remains, request_id]
+                properties:
+                  state: { type: object, additionalProperties: true }
+                  agent_suspension_lifted: { type: boolean }
+                  admin_pause_remains: { type: boolean }
+                  note: { type: [string, "null"] }
+                  request_id: { $ref: "#/components/schemas/RequestId" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -1393,20 +1475,43 @@ components:
         server_geoblock: { type: object, additionalProperties: true }
         blocking_reasons: { type: array, items: { type: string } }
         warnings: { type: array, items: { type: string } }
+    LimitDecimal:
+      description: Limite métier décimale (chaîne) ou "disabled" (désactivée explicitement). Jamais null, jamais absente.
+      oneOf:
+        - { type: string, enum: [disabled] }
+        - { $ref: "#/components/schemas/Decimal" }
+    LimitInteger:
+      description: Limite métier entière ou "disabled".
+      oneOf:
+        - { type: string, enum: [disabled] }
+        - { type: integer, minimum: 0 }
     RiskConfig:
       type: object
       additionalProperties: false
-      description: Limite à null = désactivée (choix explicite de l'administrateur). Décimaux en chaînes.
-      required: [allowed_strategies, whitelist, correlated_groups, limits, price_alert]
+      description: |
+        Politique de risque, schéma v2 (les versions v1 enregistrées sont converties à la lecture : null -> "disabled").
+        Un champ absent rend la configuration invalide ; "disabled" désactive explicitement une limite métier ;
+        markets.all_eligible autorise tous les marchés éligibles (une whitelist vide signifie toujours « aucun marché ») ;
+        strategies.dynamic accepte tout strategy_id au format valide dans un registre borné.
+        Les contrôles d'exécution (cash réel, frais, inventaire, réservations, LIMIT, tick, taille minimale, provenance,
+        marché ouvert, éligibilité) ne sont pas configurables.
+      required: [schema_version, markets, strategies, correlated_groups, limits, technical, price_alert]
       properties:
-        allowed_strategies: { type: array, items: { type: string }, maxItems: 100 }
-        whitelist:
-          type: object
-          additionalProperties: false
-          required: [market_ids, event_ids]
-          properties:
-            market_ids: { type: array, items: { type: string } }
-            event_ids: { type: array, items: { type: string } }
+        schema_version: { type: integer, enum: [2] }
+        markets:
+          oneOf:
+            - { type: object, additionalProperties: false, required: [mode], properties: { mode: { type: string, enum: [all_eligible] } } }
+            - type: object
+              additionalProperties: false
+              required: [mode, market_ids, event_ids]
+              properties:
+                mode: { type: string, enum: [whitelist] }
+                market_ids: { type: array, items: { type: string }, maxItems: 1000 }
+                event_ids: { type: array, items: { type: string }, maxItems: 1000 }
+        strategies:
+          oneOf:
+            - { type: object, additionalProperties: false, required: [mode, max_registered], properties: { mode: { type: string, enum: [dynamic] }, max_registered: { type: integer, minimum: 1, maximum: 10000 } } }
+            - { type: object, additionalProperties: false, required: [mode, allowed], properties: { mode: { type: string, enum: [registry] }, allowed: { type: array, items: { type: string }, maxItems: 100 } } }
         correlated_groups:
           type: array
           items:
@@ -1417,36 +1522,36 @@ components:
               id: { type: string }
               market_ids: { type: array, items: { type: string } }
               event_ids: { type: array, items: { type: string } }
-              max_exposure: { $ref: "#/components/schemas/NullableDecimal" }
+              max_exposure: { $ref: "#/components/schemas/LimitDecimal" }
         limits:
           type: object
           additionalProperties: false
-          required: [max_order_notional, max_market_exposure, max_event_exposure, max_group_exposure, max_total_exposure, max_open_orders, max_daily_loss, min_cash_reserve, max_spread, min_depth_notional, max_book_age_seconds, min_seconds_to_end, max_orders_per_minute, max_orders_per_day]
+          description: Limites MÉTIER (choix de l'utilisateur).
+          required: [max_order_notional, max_market_exposure, max_event_exposure, max_group_exposure, max_total_exposure, max_open_orders, max_orders_per_day, max_daily_loss, min_cash_reserve, max_spread, min_depth_notional, min_seconds_to_end]
           properties:
-            max_order_notional: { $ref: "#/components/schemas/NullableDecimal" }
-            max_market_exposure: { $ref: "#/components/schemas/NullableDecimal" }
-            max_event_exposure: { $ref: "#/components/schemas/NullableDecimal" }
-            max_group_exposure: { $ref: "#/components/schemas/NullableDecimal" }
-            max_total_exposure: { $ref: "#/components/schemas/NullableDecimal" }
-            max_open_orders: { type: [integer, "null"] }
-            max_daily_loss: { $ref: "#/components/schemas/NullableDecimal" }
+            max_order_notional: { $ref: "#/components/schemas/LimitDecimal" }
+            max_market_exposure: { $ref: "#/components/schemas/LimitDecimal" }
+            max_event_exposure: { $ref: "#/components/schemas/LimitDecimal" }
+            max_group_exposure: { $ref: "#/components/schemas/LimitDecimal" }
+            max_total_exposure: { $ref: "#/components/schemas/LimitDecimal" }
+            max_open_orders: { $ref: "#/components/schemas/LimitInteger" }
+            max_orders_per_day: { $ref: "#/components/schemas/LimitInteger" }
+            max_daily_loss: { $ref: "#/components/schemas/LimitDecimal" }
             min_cash_reserve: { $ref: "#/components/schemas/Decimal" }
-            max_spread: { $ref: "#/components/schemas/NullableDecimal" }
-            min_depth_notional: { $ref: "#/components/schemas/NullableDecimal" }
-            max_book_age_seconds: { type: integer, minimum: 1, maximum: 3600 }
-            min_seconds_to_end: { type: integer, minimum: 0 }
-            max_orders_per_minute: { type: [integer, "null"] }
-            max_orders_per_day: { type: [integer, "null"] }
-        price_alert:
+            max_spread: { $ref: "#/components/schemas/LimitDecimal" }
+            min_depth_notional: { $ref: "#/components/schemas/LimitDecimal" }
+            min_seconds_to_end: { $ref: "#/components/schemas/LimitInteger" }
+        technical:
           type: object
           additionalProperties: false
-          required: [threshold, window_seconds, cooldown_seconds]
-          description: "« 15 points » = variation ABSOLUE de 0.15 du midpoint sur la fenêtre, puis cooldown."
+          description: Protections TECHNIQUES non financières, toujours actives.
+          required: [max_book_age_seconds, max_orders_per_minute]
           properties:
-            threshold: { $ref: "#/components/schemas/Decimal" }
-            window_seconds: { type: integer, minimum: 60 }
-            cooldown_seconds: { type: integer, minimum: 60 }
-            extra_asset_ids: { type: array, items: { type: string } }
+            max_book_age_seconds: { type: integer, minimum: 1, maximum: 3600 }
+            max_orders_per_minute: { type: integer, minimum: 1, maximum: 600, description: "Anti-boucle : ordres validés par minute (annulations exclues)." }
+        price_alert:
+          type: object
+          additionalProperties: true
     ActiveRiskConfig:
       type: object
       required: [version, config, created_at, created_by]
@@ -1455,6 +1560,8 @@ components:
         config: { $ref: "#/components/schemas/RiskConfig" }
         created_at: { $ref: "#/components/schemas/Timestamp" }
         created_by: { type: string }
+        comment: { type: [string, "null"] }
+        stored_schema_version: { type: integer, enum: [1, 2], description: "Schéma de la version enregistrée (1 = converti à la lecture)" }
     EventType:
       type: string
       enum: [order.updated, fill.updated, market.resolved, oracle.dispute_detected, price.moved, risk.triggered, system.degraded]

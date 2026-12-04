@@ -9,7 +9,7 @@ import { PriceAlerts } from "../../src/workers/price-alerts.js";
 import { maybeSendNoonReport } from "../../src/workers/report.js";
 import { fixtureBook } from "../helpers/fake-polymarket.js";
 import type { Harness } from "../helpers/harness.js";
-import { makeHarness } from "../helpers/harness.js";
+import { makeHarness, makePrincipal } from "../helpers/harness.js";
 import { auth, discover, orderBody, paperSetup, permissiveConfig } from "../helpers/scenario.js";
 
 const SECRET = "cb_secret_" + "k".repeat(30);
@@ -143,22 +143,47 @@ describe("événements Instinct, alertes et rapport", () => {
     expect(tg.rows[0].text).toMatch(/aucun/);
   });
 
-  it("pause persistante après redémarrage ; les ordres ouverts ne sont pas annulés ; resume réservé à l'admin", async () => {
+  it("suspension par l'agent : persistante, ordres ouverts conservés, levée par l'agent lui-même ; pas de reprise admin pour l'agent", async () => {
     const ref = await discover(h, token);
     await h.app.inject({ method: "POST", url: "/v1/order", headers: auth(token), payload: orderBody(ref) });
-    const p = await h.app.inject({ method: "POST", url: "/v1/pause", headers: auth(token), payload: { reason: "test" } });
-    expect(p.statusCode).toBe(200); // l'agent a le scope cancel : il peut mettre en pause
+    const p = await h.app.inject({ method: "POST", url: "/v1/pause", headers: auth(token), payload: { reason: "volatilité anormale" } });
+    expect(p.statusCode).toBe(200); // l'agent a le scope cancel : il peut suspendre
+    expect(p.json().state).toMatchObject({ paused: false, agentSuspended: true, agentSuspendedReason: "volatilité anormale" });
     expect((await h.app.inject({ method: "POST", url: "/v1/admin/pause", headers: auth(token), payload: {} })).statusCode).toBe(403);
     // « Redémarrage » : nouveaux services sur la même base.
     const restarted = buildServices({ db: h.db, config: h.config, logger: h.logger, marketData: h.market, trading: null });
-    expect((await restarted.status()).paused).toBe(true);
+    const st = (await restarted.status()) as { agent_suspension: { active: boolean }; live_submission: { blocking_reasons: string[] } };
+    expect(st.agent_suspension.active).toBe(true);
+    expect(st.live_submission.blocking_reasons).toContain("trading suspendu par l'agent");
     const open = await h.db.query("SELECT COUNT(*)::int AS n FROM orders WHERE state = 'open'");
     expect(open.rows[0].n).toBe(1);
     const ref2 = await discover(h, token);
     const r = await h.app.inject({ method: "POST", url: "/v1/order", headers: auth(token), payload: orderBody(ref2, { client_order_id: "after-pause-0001" }) });
     expect(r.statusCode).toBe(423);
-    expect(r.json().error.code).toBe("trading_suspendu");
-    const resume = await h.app.inject({ method: "POST", url: "/v1/admin/resume", headers: auth(token) });
-    expect(resume.statusCode).toBe(403);
+    expect(r.json().error.message).toMatch(/suspendu par l'agent/);
+    expect((await h.app.inject({ method: "POST", url: "/v1/admin/resume", headers: auth(token) })).statusCode).toBe(403);
+    const own = await h.app.inject({ method: "POST", url: "/v1/resume", headers: auth(token) });
+    expect(own.statusCode).toBe(200);
+    expect(own.json()).toMatchObject({ agent_suspension_lifted: true, admin_pause_remains: false });
+    const r2 = await h.app.inject({ method: "POST", url: "/v1/order", headers: auth(token), payload: orderBody(ref2, { client_order_id: "after-resume-0001" }) });
+    expect(r2.statusCode).toBe(201);
+  });
+
+  it("pause ADMINISTRATEUR : l'agent ne peut pas la lever (sa reprise ne lève que sa propre suspension)", async () => {
+    const admin = await makePrincipal(h, "op", "operator", ["read", "cancel", "admin"]);
+    expect((await h.app.inject({ method: "POST", url: "/v1/admin/pause", headers: auth(admin.token), payload: { reason: "supervision" } })).statusCode).toBe(200);
+    await h.app.inject({ method: "POST", url: "/v1/pause", headers: auth(token), payload: { reason: "agent" } });
+    const own = await h.app.inject({ method: "POST", url: "/v1/resume", headers: auth(token) });
+    expect(own.statusCode).toBe(200);
+    expect(own.json()).toMatchObject({ agent_suspension_lifted: true, admin_pause_remains: true });
+    expect(own.json().note).toMatch(/administrateur/);
+    const ref = await discover(h, token);
+    const r = await h.app.inject({ method: "POST", url: "/v1/order", headers: auth(token), payload: orderBody(ref) });
+    expect(r.statusCode).toBe(423);
+    expect(r.json().error.message).toMatch(/administrateur/);
+    // Un opérateur n'utilise pas la reprise agent ; la reprise administrateur lève tout.
+    expect((await h.app.inject({ method: "POST", url: "/v1/resume", headers: auth(admin.token) })).statusCode).toBe(403);
+    expect((await h.app.inject({ method: "POST", url: "/v1/admin/resume", headers: auth(admin.token) })).statusCode).toBe(200);
+    expect((await h.app.inject({ method: "POST", url: "/v1/order", headers: auth(token), payload: orderBody(ref, { client_order_id: "after-admin-resume" }) })).statusCode).toBe(201);
   });
 });

@@ -74,7 +74,7 @@ describe("robustesse : états, concurrence, exclusivité", () => {
       expect(first.statusCode).toBe(202); // unknown, 4,5 réservés, ordre vivant chez Polymarket sous son hash
       await h.db.query("UPDATE orders SET order_id = NULL");
       t.behavior = "accept";
-      const second = await post(orderBody(await discover(h, token)));
+      const second = await post(orderBody(await discover(h, token), { decision_id: "dec-2" })); // autre décision
       // 4,5 (réservé) + 4,5 (nouveau) <= 10 : accepté. Double comptage => 13,5 > 10 => refus à tort.
       expect(second.statusCode).toBe(201);
     });

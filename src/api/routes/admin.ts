@@ -36,6 +36,11 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AppDeps): void {
     const b = parseInput(PauseBody, req.body ?? {}, "corps");
     return { state: await s.admin.pause(actor, b.reason ?? null), request_id: String(req.id) };
   });
+  // Reprise par l'agent : lève UNIQUEMENT sa propre suspension (jamais une pause de l'administrateur).
+  app.post("/resume", async (req) => {
+    const actor = actorFor(req, "trade");
+    return { ...(await s.admin.agentResume(actor)), request_id: String(req.id) };
+  });
   app.post("/admin/resume", async (req) => {
     const actor = actorFor(req, "admin");
     return { state: await s.admin.resume(actor), request_id: String(req.id) };

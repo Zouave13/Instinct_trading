@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { bootstrap } from "../bootstrap.js";
 import { DTraderError } from "../domain/errors.js";
+import { autonomousPolicy, summarizePolicy } from "../risk/config.js";
 import { createPrincipal, findPrincipalByName } from "../security/principals.js";
 import type { Principal } from "../security/principals.js";
 import type { Actor } from "../services/order-service.js";
@@ -10,7 +11,8 @@ import { POSITION_VIEWS } from "../services/positions.js";
 /**
  * Administration locale par SSH (aucun token admin à créer, stocker ou coller) : mêmes services et mêmes
  * contrôles que l'API /v1/admin, avec un principal interne « cli-admin » sans token HTTP.
- *   status | live-gate | diag | positions [ouvertes|resolues|a_reclamer|toutes] | risk-get | risk-set [commentaire] (JSON sur l'entrée standard)
+ *   status | live-gate | diag | positions [vue] | policy [show | autonome --confirm APPLIQUER-POLITIQUE-AUTONOME]
+ *   risk-get | risk-set [commentaire] (JSON v2 sur l'entrée standard)
  *   mode <read_only|paper|live> [--confirm ACTIVER-LIVE] | pause [raison] | resume | resolve-unknown <order_uuid>
  * Exemple : dtr docker compose exec -T api node dist/cli/admin.js risk-set "limites initiales" < risk.json
  */
@@ -90,6 +92,26 @@ try {
       };
       break;
     }
+    case "policy": {
+      // policy show | policy autonome --confirm APPLIQUER-POLITIQUE-AUTONOME
+      const sub = rest[0] ?? "show";
+      const active = await s.admin.getRiskConfig();
+      if (sub === "show") {
+        out = { version: active.version, created_by: active.created_by, created_at: active.created_at, comment: active.comment, stored_schema_version: active.stored_schema_version, summary: summarizePolicy(active.config), config: active.config };
+        break;
+      }
+      if (sub !== "autonome") throw new DTraderError("requete_invalide", "policy show | policy autonome --confirm APPLIQUER-POLITIQUE-AUTONOME");
+      const target = autonomousPolicy(active.config);
+      const i = rest.indexOf("--confirm");
+      if (rest[i + 1] !== "APPLIQUER-POLITIQUE-AUTONOME") {
+        out = { applied: false, preview: summarizePolicy(target), config: target, how: "relancer avec --confirm APPLIQUER-POLITIQUE-AUTONOME" };
+        break;
+      }
+      const comment = `Politique utilisateur du ${new Date().toISOString().slice(0, 10)} : tous marchés éligibles, stratégies dynamiques, totalité du capital disponible, aucun plafond métier personnalisé, aucun stop-loss automatique`;
+      const saved = await s.admin.setRiskConfig(actor, target, comment);
+      out = { applied: true, version: saved.version, summary: summarizePolicy(target), note: "Mode inchangé : l'activation du live reste une étape distincte." };
+      break;
+    }
     case "risk-get":
       out = await s.admin.getRiskConfig();
       break;
@@ -123,7 +145,7 @@ try {
       out = await s.admin.resolveUnknownAsAbsent(actor, rest[0]);
       break;
     default:
-      throw new DTraderError("requete_invalide", "commande : status | live-gate | diag | positions | risk-get | risk-set | mode | pause | resume | resolve-unknown");
+      throw new DTraderError("requete_invalide", "commande : status | live-gate | diag | positions | policy | risk-get | risk-set | mode | pause | resume | resolve-unknown");
   }
   console.log(JSON.stringify(out, null, 2));
 } catch (err) {

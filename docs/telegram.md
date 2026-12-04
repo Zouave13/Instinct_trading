@@ -60,6 +60,7 @@ Seules les commandes structurées sont acceptées. Le texte libre est refusé, e
 | `/help` | aide et syntaxe exacte de chaque commande | — |
 | `/status` | mode, pause, version de la config de risque, signer, ordres incertains, santé des composants | — |
 | `/balance [paper\|live]` | solde (`[PAPER - fictif]` en paper ; « indisponible » plutôt qu'un faux chiffre) | — |
+| `/strategies [live\|paper]` | attribution par stratégie (flux, réalisé des assets refermés, ordres par état), même source que `GET /v1/strategies` | — |
 | `/positions [live\|paper] [ouvertes\|resolues\|a_reclamer\|toutes] [page]` | positions, 8 par page ; **ouvertes** par défaut (statut inconnu inclus et signalé) | — |
 | `/orders [active] [page]` | ordres (10 par page) : état, quantités exécutée et restante, commande `/track` prête à l'emploi | — |
 | `/fills [page]` | exécutions (10 par page) : « exécuté, règlement en cours / miné / RÉGLÉ / ÉCHOUÉ », frais, lien `/track` | — |
@@ -129,6 +130,14 @@ Pour toutes les commandes :
 3. `/price <market_id> yes` et `/book <market_id> yes` : même asset que celui affiché par `/market`.
 4. `/balance`, `/positions` : chiffres réels avec leur source. « Indisponible » indique une lecture impossible, à distinguer d'une liste vide.
 5. `/positions` puis `/positions resolues`, `/positions a_reclamer`, `/positions toutes 2` : chaque ligne donne la question, l'outcome, les **parts** détenues, le prix moyen, le prix actuel, la valeur et le montant **investi** (en dollars, frais compris), le P&L publié, le statut et l'ID du marché (ou « ID marché inconnu » avec le slug si Gamma n'a pas pu être lu).
+
+**Pause, suspension, annulation.**
+- `/pause` : pause **administrateur**. Seul `/resume` (ou `/v1/admin/resume`) la lève ; Instinct ne le peut pas.
+- Instinct peut demander une **suspension agent** et lever la sienne. `/status` affiche les deux séparément, et `/resume` lève les deux.
+- `/cancel_all` : annule, un par un, **tous les ordres DTrader actifs** du mode courant (ceux d'Instinct et ceux passés par Telegram), **jamais** les ordres passés hors DTrader. Ce périmètre n'a pas changé avec la politique autonome. Instinct dispose de son propre `POST /v1/cancel-own`, limité à ses ordres.
+- Les ordres d'Instinct ne demandent aucune confirmation ; `/order` et `/confirm` (manuels) gardent la leur.
+
+**Politique.** `/risk` affiche la version active, son résumé, les plafonds métier actifs (« aucun » avec la politique autonome) et les protections techniques conservées.
 
 **Libellés.** `[COMPTE RÉEL]` marque une lecture du compte Polymarket réel (positions, solde, rapport) : il ne signifie **pas** que la soumission live est activée. `[LIVE]` est réservé aux ordres réellement soumis à Polymarket. `[PAPER]` signale le compte fictif.
 

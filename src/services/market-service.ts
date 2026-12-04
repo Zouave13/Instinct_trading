@@ -219,7 +219,7 @@ export class MarketService {
     const a = await resolveAssetParam(this.db, params);
     const cfg = await getActiveRiskConfig(this.db);
     const book = await upstream(this.market.getOrderBook(a.assetId));
-    const metrics = bookMetrics(book, cfg.config.limits.max_book_age_seconds);
+    const metrics = bookMetrics(book, cfg.config.technical.max_book_age_seconds);
     return {
       ...assetIdFields(a.meta, a.assetId),
       market_id: a.meta?.market_id ?? null,
@@ -243,7 +243,7 @@ export class MarketService {
       upstream(this.market.getOrderBook(a.assetId)),
       upstream(this.market.getLastTradePrice(a.assetId)).catch(() => null)
     ]);
-    const metrics = bookMetrics(book, cfg.config.limits.max_book_age_seconds);
+    const metrics = bookMetrics(book, cfg.config.technical.max_book_age_seconds);
     return {
       ...assetIdFields(a.meta, a.assetId),
       market_id: a.meta?.market_id ?? null,

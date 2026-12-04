@@ -3,7 +3,7 @@ import type { Logger } from "../observability/logger.js";
 import type { Db } from "../persistence/db.js";
 import { getSystemState } from "../persistence/system-state.js";
 import type { MarketDataPort, TradingPort } from "../polymarket/port.js";
-import { getActiveRiskConfig } from "../risk/config.js";
+import { getActiveRiskConfig, summarizePolicy } from "../risk/config.js";
 import { AccountService } from "./account-service.js";
 import { AdminService } from "./admin-service.js";
 import { LiveGateService } from "./live-gate.js";
@@ -54,13 +54,14 @@ export function buildServices(deps: { db: Db; config: AppConfig; logger: Logger;
       );
       const unknownOrders = await db.query<{ n: string }>("SELECT COUNT(*) AS n FROM orders WHERE state = 'unknown'");
       const gate = await liveGate.evaluate();
-      const lim = cfg.config;
-      const limitsReady = lim.allowed_strategies.length > 0 && lim.whitelist.market_ids.length + lim.whitelist.event_ids.length > 0;
+      const policy = summarizePolicy(cfg.config);
+      const limitsReady = policy.orders_possible_by_policy;
       // Soumission réelle possible seulement si TOUT est réuni ; chaque raison manquante est listée.
       const liveBlockers = [
         ...(sys.mode !== "live" ? [`mode global = ${sys.mode}`] : []),
-        ...(sys.paused ? ["trading en pause"] : []),
-        ...(limitsReady ? [] : ["stratégies autorisées ou whitelist vides"]),
+        ...(sys.paused ? ["trading en pause (administrateur)"] : []),
+        ...(sys.agentSuspended ? ["trading suspendu par l'agent"] : []),
+        ...(limitsReady ? [] : ["politique : whitelist vide ou aucune stratégie préinscrite"]),
         ...gate.blocking_reasons
       ];
       return {
@@ -69,6 +70,7 @@ export function buildServices(deps: { db: Db; config: AppConfig; logger: Logger;
         mode: sys.mode,
         paused: sys.paused,
         paused_reason: sys.pausedReason,
+        agent_suspension: { active: sys.agentSuspended, reason: sys.agentSuspendedReason, by: sys.agentSuspendedBy, since: sys.agentSuspendedAt },
         mode_updated_at: sys.updatedAt,
         risk_config_version: cfg.version,
         trading_configured: trading !== null,
@@ -80,12 +82,16 @@ export function buildServices(deps: { db: Db; config: AppConfig; logger: Logger;
           signer_configured: trading !== null,
           session_key_expires_at: config.POLYMARKET_SESSION_KEY_EXPIRES_AT ?? null
         },
-        limits: {
-          allowed_strategies: lim.allowed_strategies.length,
-          whitelisted_markets: lim.whitelist.market_ids.length,
-          whitelisted_events: lim.whitelist.event_ids.length,
-          orders_possible: limitsReady
+        // Éligibilité : DÉCLARATION de l'utilisateur (variables ELIGIBILITY_*), non vérifiée par DTrader ; seule la
+        // localisation du serveur est contrôlée techniquement (geoblock Polymarket).
+        eligibility: {
+          declared_country: config.ELIGIBILITY_DECLARED_COUNTRY ?? null,
+          attested_by_user: config.ELIGIBILITY_ATTESTED,
+          source: "déclaration de l'utilisateur (ELIGIBILITY_DECLARED_COUNTRY, ELIGIBILITY_ATTESTED) : non vérifiée par DTrader",
+          declared_jurisdiction_status: gate.declared_jurisdiction_status,
+          server_check: { ...gate.server_geoblock, jurisdiction_status: gate.server_jurisdiction_status, source: "geoblock Polymarket depuis l'IP du serveur" }
         },
+        policy: { version: cfg.version, summary: policy.text, markets_mode: policy.markets_mode, strategies_mode: policy.strategies_mode, business_limits_active: policy.business_limits_active, technical: policy.technical, technical_note: policy.technical_note, orders_possible: limitsReady },
         live_submission: {
           enabled: liveBlockers.length === 0,
           buy_allowed: liveBlockers.length === 0 && gate.buy_allowed,
