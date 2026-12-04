@@ -16,13 +16,13 @@ const OWNER = privateKeyToAccount(OWNER_KEY).address;
 const PROXY = deriveProxyWallet(OWNER);
 const SESSION_KEY = ("0x" + "11".repeat(32)) as `0x${string}`;
 const DEPOSIT_WALLET = "0x" + "22".repeat(20);
-const API_KEY = "00000000-0000-4000-8000-000000000000";
+const TEST_CLOB_KEY_ID = "00000000-0000-4000-8000-000000000000";
 const CONDITION = "0x" + "ab".repeat(32);
 
 function rawOpenOrder(id: string, over: Record<string, unknown> = {}) {
   return {
     asset_id: "1234567890", associate_trades: [], created_at: 1764800000, expiration: 0, id, maker_address: PROXY, market: CONDITION,
-    order_type: "GTC", original_size: "20", outcome: "Yes", owner: API_KEY, price: "0.40", side: "BUY", size_matched: "5", status: "LIVE", ...over
+    order_type: "GTC", original_size: "20", outcome: "Yes", owner: TEST_CLOB_KEY_ID, price: "0.40", side: "BUY", size_matched: "5", status: "LIVE", ...over
   };
 }
 
@@ -31,7 +31,7 @@ function offline(calls: string[], route: Route): typeof fetch {
   return (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     calls.push(`${init?.method ?? "GET"} ${url.pathname}${url.search}`);
-    if (url.pathname === "/auth/api-key" || url.pathname === "/auth/derive-api-key") return Response.json({ apiKey: API_KEY, secret: "c2VjcmV0c2VjcmV0c2VjcmV0", passphrase: "p" });
+    if (url.pathname === "/auth/api-key" || url.pathname === "/auth/derive-api-key") return Response.json({ apiKey: TEST_CLOB_KEY_ID, secret: "c2VjcmV0c2VjcmV0c2VjcmV0", passphrase: "p" });
     if (url.pathname === "/deployed") return Response.json({ deployed: true });
     const r = route(url);
     if (r) return Response.json(r.body, { status: r.status ?? 200 });
@@ -70,7 +70,7 @@ describe("Proxy Wallet avec signer propriétaire : ordres ouverts sans la métho
             ? { body: { count: 1, limit: 1, next_cursor: "LTE=", data: [rawOpenOrder("0x" + "02".repeat(32))] } }
             : { body: { count: 1, limit: 1, next_cursor: "page2", data: [rawOpenOrder("0x" + "01".repeat(32))] } };
         }
-        if (u.pathname === "/auth/api-keys") return { body: { apiKeys: [API_KEY] } };
+        if (u.pathname === "/auth/api-keys") return { body: { apiKeys: [TEST_CLOB_KEY_ID] } };
         return undefined;
       })
     });
@@ -84,7 +84,7 @@ describe("Proxy Wallet avec signer propriétaire : ordres ouverts sans la métho
   });
 
   it("autres identifiants API sur le compte, ou nombre inconnu : vue PARTIELLE, jamais déclarée complète", async () => {
-    for (const keys of [{ body: { apiKeys: [API_KEY, "11111111-1111-4111-8111-111111111111"] } }, { status: 500, body: { error: "boom" } }]) {
+    for (const keys of [{ body: { apiKeys: [TEST_CLOB_KEY_ID, "11111111-1111-4111-8111-111111111111"] } }, { status: 500, body: { error: "boom" } }]) {
       const { logger } = capturingLogger();
       const t = await SdkTrading.create({
         keyFile: keyFile(OWNER_KEY), walletAddress: PROXY, signerKind: "owner_eoa", logger,
