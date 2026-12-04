@@ -50,7 +50,7 @@ Perps, Combos/RFQ, récompenses (rewards), sports, bridge/dépôts, SDK Python, 
   - racine : `createPublicClient`, `createSecureClient`, `AssetType`, `OrderSide`, `OrderPostStatus`, classes d'erreur `RequestRejectedError`, `RateLimitError`, `UserInputError`, `SigningError`, `TimeoutError`, `TransportError`, `UnexpectedResponseError` ;
   - `@polymarket/client/viem` : `privateKey` (signer à partir d'une clé) ;
   - `@polymarket/client/actions` : `fetchBalanceAllowance`.
-- Méthodes du client utilisées : `search`, `fetchMarket`, `listMarketClarifications`, `fetchResolutions`, `fetchOrderBook`, `fetchLastTradePrice`, `fetchMidpoints`, `listPositions`, `createLimitOrder`, `postOrder`, `fetchOrder`, `listWalletOpenOrders`, `listAccountTrades`, `cancelOrder`, `cancelAll`, `fetchClosedOnlyMode`.
+- Méthodes du client utilisées : `search`, `fetchMarket`, `listMarketClarifications`, `fetchResolutions`, `fetchOrderBook`, `fetchLastTradePrice`, `fetchMidpoints`, `listPositions`, `createLimitOrder`, `postOrder`, `fetchOrder`, `listWalletOpenOrders` (Deposit Wallet seulement), `listOpenOrders` + `fetchApiKeys` (EOA, Proxy, Safe), `listAccountTrades`, `cancelOrder`, `cancelAll`, `fetchClosedOnlyMode`.
 - Méthodes **jamais appelées** (et non exposées) : transferts ERC-20, retraits, bridge, `splitPosition`/`mergePositions`/`redeemPositions`, `authorizeSessionKey`/`revokeSessionKey`, approbations de trading, heartbeats d'ordres, perps, RFQ. Le signer fourni au SDK **refuse `sendTransaction`**.
 - `createSecureClient({ signer, wallet, fetch })` : sans `wallet`, le SDK utilise le Deposit Wallet déterministe du signer et peut le déployer ; DTrader passe toujours `wallet` explicitement.
 

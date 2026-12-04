@@ -7,9 +7,11 @@ import {
   RateLimitError,
   RequestRejectedError,
   SigningError,
-  UserInputError
+  UserInputError,
+  WalletType
 } from "@polymarket/client";
-import { fetchBalanceAllowance } from "@polymarket/client/actions";
+import { fetchApiKeys, fetchBalanceAllowance } from "@polymarket/client/actions";
+import { DTraderError } from "../domain/errors.js";
 import { privateKey } from "@polymarket/client/viem";
 import { hashTypedData } from "viem";
 import { readSecretFile } from "../config/config.js";
@@ -21,6 +23,7 @@ import type {
   BalanceAllowance,
   CancelOutcome,
   MarketDataPort,
+  OpenOrdersView,
   PostOrderOutcome,
   PreparedOrder,
   TradingPort
@@ -53,6 +56,8 @@ type AnyRec = Record<string, unknown>;
 type LooseClient = Record<string, (...args: unknown[]) => unknown>;
 
 const POSITIONS_PAGE_SIZE = 500;
+const ORDERS_MAX_PAGES = 50;
+const PARTIAL_PAGES = "pagination interrompue : liste des ordres partielle";
 const POSITIONS_MAX_PAGES = 20;
 
 function timeoutFetch(defaultTimeoutMs: number): typeof fetch {
@@ -67,8 +72,15 @@ function isNotFound(err: unknown): boolean {
   return err instanceof RequestRejectedError && err.status === 404;
 }
 
-function wrapRead(err: unknown, what: string): never {
-  if (err instanceof UserInputError) throw err;
+export function wrapRead(err: unknown, what: string): never {
+  // UserInputError du SDK : opération refusée AVANT tout appel réseau (paramètre invalide ou fonction réservée à un
+  // autre type de compte). Normalisée : jamais présentée comme une panne ni comme une erreur interne.
+  if (err instanceof UserInputError) {
+    throw new DTraderError("operation_non_supportee", `Lecture Polymarket non prise en charge (${what}) : ${err.message.slice(0, 200)}`, {
+      details: { operation: what, sdk_error: "UserInputError" },
+      cause: err
+    });
+  }
   throw new UpstreamUnavailableError(`Lecture Polymarket impossible (${what})`, { cause: err });
 }
 
@@ -489,18 +501,64 @@ export class SdkTrading implements TradingPort {
     }
   }
 
-  async listWalletOpenOrders(): Promise<UpstreamOrder[]> {
+  /**
+   * Le SDK réserve listWalletOpenOrders aux Deposit Wallets (UserInputError « Wallet-wide orders require a Deposit
+   * Wallet. » sinon). Pour un EOA, un Proxy ou un Safe, seule listOpenOrders existe : elle couvre les ordres passés
+   * avec les identifiants API de ce client. La vue n'est déclarée complète que si fetchApiKeys confirme que le compte
+   * n'a qu'un identifiant API, celui de DTrader ; sinon, ou si cette lecture échoue, elle est marquée partielle.
+   */
+  async listOpenOrdersForRisk(): Promise<OpenOrdersView> {
+    if (this.isDepositWallet) {
+      const r = await this.collectOrders(() => this.client.listWalletOpenOrders!({}), "wallet_open_orders");
+      return { orders: r.orders, method: "listWalletOpenOrders", scope: "wallet", complete: r.complete, api_keys: null, limits: r.complete ? [] : [PARTIAL_PAGES] };
+    }
+    const r = await this.collectOrders(() => this.client.listOpenOrders!({}), "open_orders");
+    const limits: string[] = r.complete ? [] : [PARTIAL_PAGES];
+    let apiKeys: number | null = null;
     try {
-      const out: UpstreamOrder[] = [];
-      const pag = this.client.listWalletOpenOrders!({}) as AsyncIterable<{ items: unknown[] }>;
-      let pages = 0;
-      for await (const page of pag) {
-        for (const o of page.items) out.push(normalizeUpstreamOrder(o));
-        if (++pages >= 50) break;
+      const keys = (await fetchApiKeys(this.client as never)).map(String);
+      apiKeys = keys.length;
+      const current = this.currentApiKey();
+      if (keys.length !== 1 || current === null || keys[0] !== current) {
+        limits.push(`${keys.length} identifiant(s) API sur ce compte : les ordres passés avec un autre identifiant (site, autre outil) ne sont pas visibles par DTrader`);
       }
-      return out;
+    } catch {
+      limits.push("nombre d'identifiants API du compte inconnu (lecture impossible) : des ordres passés avec un autre identifiant peuvent être invisibles");
+    }
+    return { orders: r.orders, method: "listOpenOrders", scope: "credentials", complete: limits.length === 0, api_keys: apiKeys, limits };
+  }
+
+  private get isDepositWallet(): boolean {
+    return this.walletType === String(WalletType.DEPOSIT_WALLET) || this.walletType === "DEPOSIT_WALLET";
+  }
+
+  private currentApiKey(): string | null {
+    try {
+      const creds = (this.client as unknown as { credentials?: { key?: unknown } }).credentials;
+      return typeof creds?.key === "string" ? creds.key : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async collectOrders(list: () => unknown, what: string): Promise<{ orders: UpstreamOrder[]; complete: boolean }> {
+    try {
+      const orders: UpstreamOrder[] = [];
+      const pag = list() as AsyncIterable<{ items: unknown[]; hasMore?: boolean; limitReached?: boolean }>;
+      let pages = 0;
+      let complete = true;
+      for await (const page of pag) {
+        for (const o of page.items) orders.push(normalizeUpstreamOrder(o));
+        pages++;
+        if (page.limitReached) complete = false;
+        if (page.hasMore && pages >= ORDERS_MAX_PAGES) {
+          complete = false;
+          break;
+        }
+      }
+      return { orders, complete };
     } catch (err) {
-      wrapRead(err, "wallet_open_orders");
+      wrapRead(err, what);
     }
   }
 
@@ -602,12 +660,16 @@ export class SdkTrading implements TradingPort {
   describeVisibility(): { orders: string; trades: string; notifications: string } {
     if (this.signerKind === "session_key") {
       return {
-        orders: "fetchOrder/listOpenOrders : ordres de cette session key uniquement ; listWalletOpenOrders : tous les signers du wallet",
+        orders: "listWalletOpenOrders : ordres ouverts de tous les signers du Deposit Wallet ; fetchOrder : ordres de cette session key",
         trades: "listAccountTrades : trades des ordres de cette session key uniquement",
         notifications: "notifications de cette session key uniquement"
       };
     }
-    return { orders: "ordres du signer propriétaire", trades: "trades du signer propriétaire", notifications: "signer propriétaire" };
+    return {
+      orders: "listOpenOrders : ordres passés avec les identifiants API de DTrader ; complet seulement si le compte n'a pas d'autre identifiant API (fetchApiKeys)",
+      trades: "listAccountTrades : trades du signer propriétaire",
+      notifications: "signer propriétaire"
+    };
   }
 }
 

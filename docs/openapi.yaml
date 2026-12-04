@@ -1036,7 +1036,7 @@ components:
         incertaine (réconciliation par hash, jamais de resoumission) ; rejected/cancelled/expired/filled terminaux.
     ErrorCode:
       type: string
-      enum: [auth_invalide, acces_interdit, requete_invalide, token_invalide, asset_invalide, asset_non_decouvert, discovery_expiree, decision_expiree, marche_non_autorise, marche_ferme, fonds_insuffisants, allowance_insuffisante, position_insuffisante, limite_depassee, prix_invalide, quantite_invalide, donnees_perimees, trading_suspendu, idempotence_conflict, ordre_introuvable, marche_introuvable, etat_incompatible, restriction_geographique, upstream_indisponible, soumission_indeterminee, rate_limited, erreur_interne]
+      enum: [auth_invalide, acces_interdit, requete_invalide, token_invalide, asset_invalide, asset_non_decouvert, discovery_expiree, decision_expiree, marche_non_autorise, marche_ferme, fonds_insuffisants, allowance_insuffisante, position_insuffisante, limite_depassee, prix_invalide, quantite_invalide, donnees_perimees, trading_suspendu, idempotence_conflict, ordre_introuvable, marche_introuvable, etat_incompatible, restriction_geographique, upstream_indisponible, operation_non_supportee, vue_ordres_incomplete, soumission_indeterminee, rate_limited, erreur_interne]
     Error:
       type: object
       required: [error]
@@ -1317,6 +1317,19 @@ components:
         collateral: { $ref: "#/components/schemas/NullableDecimal" }
         reserved_by_open_orders: { $ref: "#/components/schemas/NullableDecimal" }
         available: { $ref: "#/components/schemas/NullableDecimal" }
+        available_upper_bound: { $ref: "#/components/schemas/NullableDecimal" }
+        available_certainty: { type: string, enum: [certain, majorant, inconnu], description: "certain : vue complète des ordres ouverts ; majorant : vue partielle (available null, available_upper_bound = au plus) ; inconnu : ordres ouverts illisibles" }
+        committed_by_external_orders: { $ref: "#/components/schemas/NullableDecimal" }
+        external_open_orders: { type: [integer, "null"] }
+        open_orders_view:
+          type: [object, "null"]
+          properties:
+            method: { type: string, enum: [listWalletOpenOrders, listOpenOrders] }
+            scope: { type: string, enum: [wallet, credentials] }
+            complete: { type: boolean }
+            api_keys: { type: [integer, "null"] }
+            limits: { type: array, items: { type: string } }
+        open_orders_error: { type: [object, "null"], properties: { code: { type: string }, message: { type: string } } }
         allowances: { type: [object, "null"], additionalProperties: { type: string } }
         source: { type: [string, "null"], enum: [paper_ledger, polymarket_clob_balance_allowance, snapshot, null] }
         as_of: { $ref: "#/components/schemas/NullableTimestamp" }

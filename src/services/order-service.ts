@@ -308,9 +308,15 @@ export class OrderService {
         const b = await upstream(t.getConditionalBalance(input.asset_id, disc.protocol_version));
         shares = new D(b.balanceBase).div(1_000_000);
       }
-      // Ordres ouverts de TOUS les signers du wallet (y compris hors DTrader) : lecture obligatoire, sinon refus
-      // (fail-closed) plutôt qu'une exposition sous-estimée.
-      walletOpenOrders = await upstream(t.listWalletOpenOrders());
+      // Ordres ouverts du compte (y compris hors DTrader) : lecture obligatoire ET complète, sinon refus (fail-closed)
+      // plutôt qu'une exposition ou un engagement de cash sous-estimés. Le périmètre dépend du type de wallet.
+      const view = await upstream(t.listOpenOrdersForRisk());
+      if (!view.complete) {
+        throw new DTraderError("vue_ordres_incomplete", "Ordres ouverts du compte non vérifiables en totalité : soumission refusée (contrôle du risque impossible)", {
+          details: { method: view.method, scope: view.scope, api_keys: view.api_keys, limits: view.limits }
+        });
+      }
+      walletOpenOrders = view.orders;
     }
 
     const cfg = await getActiveRiskConfig(this.db);

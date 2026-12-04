@@ -4,6 +4,7 @@ import type { Db } from "../persistence/db.js";
 import { getSystemState } from "../persistence/system-state.js";
 import type { MarketDataPort, TradingPort } from "../polymarket/port.js";
 import { UpstreamUnavailableError } from "../polymarket/port.js";
+import type { OpenOrdersView } from "../polymarket/port.js";
 import { externalBuyCommitment, externalOpenOrders, ledgerPositions, paperCash, presentOrder } from "./ledger.js";
 import type { OrderRow } from "./ledger.js";
 import type { PositionView } from "./positions.js";
@@ -110,16 +111,24 @@ export class AccountService {
       };
     }
     const r = await this.reserved(acc.id);
-    // Ordres ouverts hors DTrader (site, autre outil) : ils engagent aussi du cash. Lecture impossible =>
-    // engagement et disponible INCONNUS (null), jamais surestimés.
+    // Ordres ouverts hors DTrader (site, autre outil) : ils engagent aussi du cash. Trois cas, jamais confondus :
+    //  - vue complète : engagement et disponible CERTAINS ;
+    //  - vue partielle (ex. Proxy Wallet avec d'autres identifiants API) : engagement visible = minimum, disponible
+    //    = MAJORANT (« au plus »), jamais présenté comme certain ;
+    //  - lecture impossible ou non prise en charge : engagement et disponible INCONNUS (null), avec la raison.
     let externalCommitted: InstanceType<typeof D> | null = null;
     let externalCount: number | null = null;
+    let view: OpenOrdersView | null = null;
+    let viewError: { code: string; message: string } | null = null;
     try {
-      const ext = await externalOpenOrders(this.db, await this.trading.listWalletOpenOrders());
+      view = await this.trading.listOpenOrdersForRisk();
+      const ext = await externalOpenOrders(this.db, view.orders);
       externalCommitted = externalBuyCommitment(ext);
       externalCount = ext.length;
     } catch (err) {
-      if (!(err instanceof UpstreamUnavailableError)) throw err;
+      if (err instanceof UpstreamUnavailableError) viewError = { code: "upstream_indisponible", message: "Ordres ouverts Polymarket indisponibles" };
+      else if (err instanceof DTraderError) viewError = { code: err.code, message: err.message };
+      else throw err;
     }
     try {
       const b = await this.trading.getCollateralBalance();
@@ -132,6 +141,8 @@ export class AccountService {
         b.balanceBase,
         JSON.stringify(b.allowances)
       ]);
+      const computed = externalCommitted === null ? null : new D(collateral).minus(r.cash).minus(externalCommitted).toFixed();
+      const certain = view !== null && view.complete;
       return {
         account_id: acc.id,
         account_kind: "live",
@@ -141,12 +152,16 @@ export class AccountService {
         reserved_by_open_orders: r.cash.toFixed(),
         committed_by_external_orders: externalCommitted === null ? null : externalCommitted.toFixed(),
         external_open_orders: externalCount,
-        available: externalCommitted === null ? null : new D(collateral).minus(r.cash).minus(externalCommitted).toFixed(),
+        available: certain ? computed : null,
+        available_upper_bound: !certain && computed !== null ? computed : null,
+        available_certainty: certain ? "certain" : computed !== null ? "majorant" : "inconnu",
+        open_orders_view: view ? { method: view.method, scope: view.scope, complete: view.complete, api_keys: view.api_keys, limits: view.limits } : null,
+        open_orders_error: viewError,
         allowances,
         source: "polymarket_clob_balance_allowance",
         as_of: now,
         stale: false,
-        status: "ok"
+        status: certain ? "ok" : "degraded"
       };
     } catch (err) {
       if (!(err instanceof UpstreamUnavailableError)) throw err;

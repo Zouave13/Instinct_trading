@@ -1,0 +1,133 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createSecureClient, UserInputError } from "@polymarket/client";
+import { privateKey } from "@polymarket/client/viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { describe, expect, it } from "vitest";
+import { DTraderError } from "../../src/domain/errors.js";
+import { restrictedSigner, SdkTrading, wrapRead } from "../../src/polymarket/sdk-adapter.js";
+import { deriveProxyWallet } from "../../src/polymarket/wallet-derivation.js";
+import { capturingLogger } from "../helpers/harness.js";
+
+// Clés de TEST publiques (jamais utilisées sur un compte réel). Aucun appel réseau : fetch est simulé.
+const OWNER_KEY = ("0x" + "33".repeat(32)) as `0x${string}`;
+const OWNER = privateKeyToAccount(OWNER_KEY).address;
+const PROXY = deriveProxyWallet(OWNER);
+const SESSION_KEY = ("0x" + "11".repeat(32)) as `0x${string}`;
+const DEPOSIT_WALLET = "0x" + "22".repeat(20);
+const API_KEY = "00000000-0000-4000-8000-000000000000";
+const CONDITION = "0x" + "ab".repeat(32);
+
+function rawOpenOrder(id: string, over: Record<string, unknown> = {}) {
+  return {
+    asset_id: "1234567890", associate_trades: [], created_at: 1764800000, expiration: 0, id, maker_address: PROXY, market: CONDITION,
+    order_type: "GTC", original_size: "20", outcome: "Yes", owner: API_KEY, price: "0.40", side: "BUY", size_matched: "5", status: "LIVE", ...over
+  };
+}
+
+type Route = (url: URL) => { status?: number; body: unknown } | undefined;
+function offline(calls: string[], route: Route): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    calls.push(`${init?.method ?? "GET"} ${url.pathname}${url.search}`);
+    if (url.pathname === "/auth/api-key" || url.pathname === "/auth/derive-api-key") return Response.json({ apiKey: API_KEY, secret: "c2VjcmV0c2VjcmV0c2VjcmV0", passphrase: "p" });
+    if (url.pathname === "/deployed") return Response.json({ deployed: true });
+    const r = route(url);
+    if (r) return Response.json(r.body, { status: r.status ?? 200 });
+    return Response.json({ error: "offline" }, { status: 404 });
+  }) as typeof fetch;
+}
+function keyFile(key: string): string {
+  const f = path.join(mkdtempSync(path.join(tmpdir(), "dtr-key-")), "key");
+  writeFileSync(f, key, { mode: 0o600 });
+  return f;
+}
+
+describe("Proxy Wallet avec signer propriétaire : ordres ouverts sans la méthode réservée aux Deposit Wallets", () => {
+  it("le SDK réel refuse listWalletOpenOrders pour ce compte (erreur constatée en production)", async () => {
+    const calls: string[] = [];
+    const signer = restrictedSigner(privateKey(OWNER_KEY), { wallet: PROXY, signer: OWNER, signerKind: "owner_eoa" });
+    const client = (await createSecureClient({ signer: signer as never, wallet: PROXY, fetch: offline(calls, () => undefined) })) as unknown as {
+      listWalletOpenOrders(r: unknown): AsyncIterable<unknown>;
+    };
+    const iterate = async () => {
+      for await (const _ of client.listWalletOpenOrders({})) void _;
+    };
+    await expect(iterate()).rejects.toThrow(UserInputError);
+    await expect(iterate()).rejects.toThrow("Wallet-wide orders require a Deposit Wallet.");
+    expect(calls.some((c) => c.includes("wallet-open-orders"))).toBe(false); // refus avant tout appel réseau
+  });
+
+  it("lecture compatible (listOpenOrders, toutes les pages) + un seul identifiant API = vue complète", async () => {
+    const calls: string[] = [];
+    const { logger } = capturingLogger();
+    const t = await SdkTrading.create({
+      keyFile: keyFile(OWNER_KEY), walletAddress: PROXY, signerKind: "owner_eoa", logger,
+      fetchImpl: offline(calls, (u) => {
+        if (u.pathname === "/data/orders") {
+          return u.searchParams.get("next_cursor") === "page2"
+            ? { body: { count: 1, limit: 1, next_cursor: "LTE=", data: [rawOpenOrder("0x" + "02".repeat(32))] } }
+            : { body: { count: 1, limit: 1, next_cursor: "page2", data: [rawOpenOrder("0x" + "01".repeat(32))] } };
+        }
+        if (u.pathname === "/auth/api-keys") return { body: { apiKeys: [API_KEY] } };
+        return undefined;
+      })
+    });
+    expect(t.walletType).toBe("1"); // POLY_PROXY
+    const v = await t.listOpenOrdersForRisk();
+    expect(v).toMatchObject({ method: "listOpenOrders", scope: "credentials", complete: true, api_keys: 1, limits: [] });
+    expect(v.orders.map((o) => o.order_id)).toEqual(["0x" + "01".repeat(32), "0x" + "02".repeat(32)]);
+    expect(v.orders[0]).toMatchObject({ side: "buy", price: "0.40", original_size: "20", size_matched: "5", status: "live" });
+    expect(calls.some((c) => c.includes("wallet-open-orders"))).toBe(false);
+    expect(calls.filter((c) => c.startsWith("GET /data/orders"))).toHaveLength(2);
+  });
+
+  it("autres identifiants API sur le compte, ou nombre inconnu : vue PARTIELLE, jamais déclarée complète", async () => {
+    for (const keys of [{ body: { apiKeys: [API_KEY, "11111111-1111-4111-8111-111111111111"] } }, { status: 500, body: { error: "boom" } }]) {
+      const { logger } = capturingLogger();
+      const t = await SdkTrading.create({
+        keyFile: keyFile(OWNER_KEY), walletAddress: PROXY, signerKind: "owner_eoa", logger,
+        fetchImpl: offline([], (u) => (u.pathname === "/data/orders" ? { body: { count: 0, limit: 100, next_cursor: "LTE=", data: [] } } : u.pathname === "/auth/api-keys" ? keys : undefined))
+      });
+      const v = await t.listOpenOrdersForRisk();
+      expect(v.complete).toBe(false);
+      expect(v.limits.join(" ")).toMatch(keys.status ? /inconnu/ : /2 identifiant\(s\) API/);
+    }
+  });
+});
+
+describe("Deposit Wallet avec session key : méthode wallet-wide (tous les signers)", () => {
+  it("listWalletOpenOrders utilisée ; ordres de tous les signers ; pas de listOpenOrders", async () => {
+    const calls: string[] = [];
+    const { logger } = capturingLogger();
+    const t = await SdkTrading.create({
+      keyFile: keyFile(SESSION_KEY), walletAddress: DEPOSIT_WALLET, signerKind: "session_key", logger,
+      fetchImpl: offline(calls, (u) =>
+        u.pathname === "/data/wallet-open-orders"
+          ? { body: { next_cursor: "", data: [{ ...rawOpenOrder("0x" + "03".repeat(32), { maker_address: DEPOSIT_WALLET }), signer_address: "0x" + "44".repeat(20) }] } }
+          : undefined
+      )
+    });
+    expect(t.walletType).toBe("3"); // DEPOSIT_WALLET
+    const v = await t.listOpenOrdersForRisk();
+    expect(v).toMatchObject({ method: "listWalletOpenOrders", scope: "wallet", complete: true, api_keys: null });
+    expect(v.orders).toHaveLength(1);
+    expect(v.orders[0]!.signer_address?.toLowerCase()).toBe("0x" + "44".repeat(20));
+    expect(calls.some((c) => c.startsWith("GET /data/orders"))).toBe(false);
+  });
+});
+
+describe("normalisation des erreurs de lecture", () => {
+  it("UserInputError du SDK -> operation_non_supportee (422), jamais erreur interne ni panne", () => {
+    let caught: unknown;
+    try {
+      wrapRead(new UserInputError("Wallet-wide orders require a Deposit Wallet."), "wallet_open_orders");
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(DTraderError);
+    expect(caught).toMatchObject({ code: "operation_non_supportee", status: 422, retryable: false });
+    expect((caught as Error).message).toContain("Wallet-wide orders require a Deposit Wallet.");
+  });
+});

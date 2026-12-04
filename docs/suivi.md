@@ -69,6 +69,25 @@ Signer du compte actuel (option A) :
 
 Non exécuté : aucune clé saisie, aucun signer activé, aucun ordre possible.
 
+## Ordres ouverts du Proxy Wallet (2026-12-04)
+
+L'activation du signer est confirmée par l'utilisateur :
+- `owner_eoa`, wallet type 1 ;
+- `polymarket_signer`, `reconciler` et `live_snapshot` : ok ;
+- mode `read_only`.
+
+`/balance live` échouait pourtant : `UserInputError: Wallet-wide orders require a Deposit Wallet.` (tg_991275246).
+
+- **Cause.** `SdkTrading.listWalletOpenOrders` appelait la méthode SDK réservée aux Deposit Wallets. Ses deux usages, le solde (`AccountService.balance`) et le contrôle du risque avant soumission (`OrderService`), sont corrigés. L'erreur `UserInputError` traversait la normalisation et finissait en « Erreur interne ».
+- **Correctif.**
+  - `listOpenOrdersForRisk` choisit la méthode selon le type de wallet constaté :
+    - Deposit Wallet : `listWalletOpenOrders` ;
+    - EOA, Proxy, Safe : `listOpenOrders`, toutes les pages (au plus 50), puis `fetchApiKeys` en lecture.
+  - La vue n'est complète qu'avec un seul identifiant API, celui de DTrader.
+  - Disponible : certain, majorant ou inconnu, selon la vue.
+  - Soumission refusée si la vue est incomplète ou illisible.
+  - `UserInputError` est normalisée en `operation_non_supportee`.
+
 ## Mise à jour au réveil (NON exécutée en production)
 
 Le `deploy.sh` en production (cfbb359) est l'ancienne version : on récupère d'abord le commit, pour que la **nouvelle** version du script s'exécute dès le départ. La sauvegarde est configurée avant la migration 0003 (ajout d'une colonne avec valeur par défaut, compatible avec l'ancien code en cas de retour arrière).

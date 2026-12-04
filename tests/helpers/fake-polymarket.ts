@@ -1,4 +1,4 @@
-import type { BalanceAllowance, CancelOutcome, MarketDataPort, PostOrderOutcome, PreparedOrder, TradingPort } from "../../src/polymarket/port.js";
+import type { BalanceAllowance, CancelOutcome, MarketDataPort, OpenOrdersView, PostOrderOutcome, PreparedOrder, TradingPort } from "../../src/polymarket/port.js";
 import { UncertainSubmissionError, UpstreamUnavailableError } from "../../src/polymarket/port.js";
 import type {
   Clarification,
@@ -165,9 +165,11 @@ export class FakeTrading implements TradingPort {
   externalOpen: UpstreamOrder[] = [];
   failWalletOrders = false;
   duringPost: ((orderHash: string) => Promise<void>) | null = null;
-  async listWalletOpenOrders() {
+  /** Vue des ordres ouverts : complète par défaut (Deposit Wallet) ; `openOrdersView` simule un autre périmètre. */
+  openOrdersView: Pick<OpenOrdersView, "method" | "scope" | "complete" | "api_keys" | "limits"> = { method: "listWalletOpenOrders", scope: "wallet", complete: true, api_keys: null, limits: [] };
+  async listOpenOrdersForRisk(): Promise<OpenOrdersView> {
     if (this.failWalletOrders) throw new UpstreamUnavailableError("wallet orders indisponibles");
-    return [...[...this.remote.values()].filter((o) => o.status === "live"), ...this.externalOpen];
+    return { ...this.openOrdersView, orders: [...[...this.remote.values()].filter((o) => o.status === "live"), ...this.externalOpen] };
   }
   async getOrder(id: string) {
     return this.remote.get(id) ?? null;

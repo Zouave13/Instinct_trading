@@ -145,6 +145,7 @@ export class TelegramCommands {
       if (err instanceof DTraderError) {
         // Source indisponible : ce n'est pas un refus métier ; aucune action n'a été effectuée.
         if (UNAVAILABLE.has(err.code)) return `Indisponible (${err.code}) : ${err.message}\nAucune action effectuée. Réessayer plus tard.`;
+        if (err.code === "operation_non_supportee") return `Non pris en charge pour ce compte (${err.code}) : ${err.message}\nAucune action effectuée.`;
         return `Refusé (${err.code}) : ${err.message}`;
       }
       if (err instanceof ZodError) return `Paramètres invalides : ${err.issues.map((i) => `${i.path.join(".")} ${i.message}`).join(" ; ").slice(0, 300)}\nAucune action effectuée.`;
@@ -178,8 +179,25 @@ export class TelegramCommands {
         const b = await s.accounts.balance(this.accountArg(args));
         const tag = b.simulated ? "[PAPER - fictif] " : "[COMPTE RÉEL] ";
         if (b.status === "unavailable") return `Solde indisponible : ${"reason" in b ? b.reason : "n/d"}`;
-        const ext = "committed_by_external_orders" in b ? `\nEngagé par ordres hors DTrader : ${b.committed_by_external_orders === null ? "inconnu (lecture impossible)" : `${b.committed_by_external_orders} (${b.external_open_orders} ordre(s))`}` : "";
-        return `${tag}Solde ${b.currency} : ${fmtNum(b.collateral)}\nRéservé (ordres DTrader actifs) : ${fmtNum(b.reserved_by_open_orders)}${ext}\nDisponible : ${fmtNum(b.available)}\nSource : ${b.source} @ ${b.as_of}${b.stale ? " (PÉRIMÉ)" : ""}`;
+        if (!("open_orders_view" in b)) {
+          return `${tag}Solde ${b.currency} : ${fmtNum(b.collateral)}\nRéservé (ordres DTrader actifs) : ${fmtNum(b.reserved_by_open_orders)}\nDisponible : ${fmtNum(b.available)}\nSource : ${b.source} @ ${b.as_of}${b.stale ? " (PÉRIMÉ)" : ""}`;
+        }
+        const v = b.open_orders_view;
+        const err = b.open_orders_error;
+        const lines = [`${tag}Solde ${b.currency} : ${fmtNum(b.collateral)}`, `Réservé (ordres DTrader actifs) : ${fmtNum(b.reserved_by_open_orders)}`];
+        if (err || !v) lines.push(`Ordres hors DTrader : INCONNUS (${err ? `${err.code} : ${err.message}` : "lecture impossible"})`);
+        else if (v.complete) lines.push(`Ordres hors DTrader : ${fmtNum(b.committed_by_external_orders)} engagés (${b.external_open_orders} ordre(s))`);
+        else lines.push(`Ordres hors DTrader : au moins ${fmtNum(b.committed_by_external_orders)} engagés (${b.external_open_orders} ordre(s) visibles) - vue PARTIELLE`);
+        if (b.available_certainty === "certain") lines.push(`Disponible : ${fmtNum(b.available)}`);
+        else if (b.available_certainty === "majorant") lines.push(`Disponible : au plus ${fmtNum(b.available_upper_bound)} (NON garanti : vue partielle des ordres ouverts)`);
+        else lines.push("Disponible : INCONNU (ordres ouverts non lisibles)");
+        if (v) {
+          lines.push(`Périmètre : ${v.method} (${v.scope === "wallet" ? "tous les signers du wallet" : "ordres passés avec les identifiants API de DTrader"})${v.api_keys !== null ? ` ; ${v.api_keys} identifiant(s) API sur le compte` : ""}`);
+          for (const l of v.limits) lines.push(`Limite : ${l}`);
+        }
+        if (!v?.complete) lines.push("Nouvelles soumissions live : bloquées tant que les ordres ouverts ne sont pas vérifiables en totalité.");
+        lines.push(`Source : ${b.source} @ ${b.as_of}${b.stale ? " (PÉRIMÉ)" : ""}`);
+        return lines.join("\n");
       }
       case "positions":
         return this.positions(args);

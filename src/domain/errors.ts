@@ -27,6 +27,10 @@ export const ERROR_CODES = {
   etat_incompatible: { status: 409, retryable: false },
   restriction_geographique: { status: 451, retryable: false },
   upstream_indisponible: { status: 502, retryable: true },
+  /** Lecture refusée par le SDK pour ce type de compte ou ce paramètre (aucun appel effectué). */
+  operation_non_supportee: { status: 422, retryable: false },
+  /** Données nécessaires au contrôle du risque incomplètes (ex. ordres ouverts du compte non vérifiables en totalité). */
+  vue_ordres_incomplete: { status: 409, retryable: false },
   soumission_indeterminee: { status: 202, retryable: false },
   rate_limited: { status: 429, retryable: true },
   erreur_interne: { status: 500, retryable: false }

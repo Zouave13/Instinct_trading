@@ -159,7 +159,7 @@ describe("ordres live (faux CLOB, aucun fonds réel)", () => {
     it("ordre absent de la liste des ouverts mais live via fetchOrder : rien n'est libéré ; introuvable : divergence", async () => {
       const ref = await discover(h, token);
       const o = (await post(orderBody(ref))).json().order;
-      t.listWalletOpenOrders = async () => [];
+      t.listOpenOrdersForRisk = async () => ({ orders: [], method: "listWalletOpenOrders", scope: "wallet", complete: true, api_keys: null, limits: [] });
       await rec.run();
       expect((await get(o.order_uuid)).state).toBe("open");
       t.remote.delete(o.order_id);

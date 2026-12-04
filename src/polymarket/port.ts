@@ -69,6 +69,20 @@ export type BalanceAllowance = {
   allowances: Record<string, string>;
 };
 
+export type OpenOrdersView = {
+  orders: UpstreamOrder[];
+  /** Méthode du SDK utilisée. */
+  method: "listWalletOpenOrders" | "listOpenOrders";
+  /** wallet : tous les signers du Deposit Wallet ; credentials : ordres passés avec les identifiants API de DTrader. */
+  scope: "wallet" | "credentials";
+  /** true UNIQUEMENT si tous les ordres ouverts du wallet sont couverts (sinon : vue partielle, jamais présentée comme complète). */
+  complete: boolean;
+  /** Nombre d'identifiants API du compte (null : non applicable ou lecture impossible). */
+  api_keys: number | null;
+  /** Limites constatées, en clair. */
+  limits: string[];
+};
+
 /** Accès authentifié au compte (live uniquement). */
 export interface TradingPort {
   readonly walletAddress: string;
@@ -77,8 +91,12 @@ export interface TradingPort {
   readonly signerKind: "session_key" | "owner_eoa";
   getCollateralBalance(): Promise<BalanceAllowance>;
   getConditionalBalance(assetId: string, version: ProtocolVersion): Promise<BalanceAllowance>;
-  /** Ordres ouverts de tout le wallet (tous signers) — visible par une session key. */
-  listWalletOpenOrders(): Promise<UpstreamOrder[]>;
+  /**
+   * Ordres ouverts du compte pour le contrôle du risque, avec leur périmètre RÉEL selon le type de wallet constaté :
+   * Deposit Wallet -> listWalletOpenOrders (tous les signers) ; EOA, Proxy, Safe -> listOpenOrders (ordres passés
+   * avec les identifiants API de DTrader), complet seulement si le compte n'a pas d'autre identifiant API.
+   */
+  listOpenOrdersForRisk(): Promise<OpenOrdersView>;
   /** null si l'ordre est inconnu (404). Une session key ne voit que ses propres ordres. */
   getOrder(orderId: string): Promise<UpstreamOrder | null>;
   /** Trades associés aux ordres de CE signer (limite documentée des session keys). */

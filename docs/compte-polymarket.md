@@ -64,7 +64,7 @@ Une mauvaise clé configurée pour un Proxy serait donc prise pour une session k
 | Compatibilité aujourd'hui | **Oui**. SDK 0.21.0 : `OWNER / POLY_PROXY`. Signature d'ordre testée **hors ligne** avec le SDK réel : `signatureType` 1, maker = proxy, signer = propriétaire, hash vérifié. **Jamais testée sur Polymarket réel.** | Les session keys sont **réservées aux Deposit Wallets**. Pour les Proxy et Safe, la documentation annonce une migration « prévue », sans date : votre compte actuel **ne peut pas** en recevoir. Il faudrait **un autre compte**, créé par vous, si les conditions de Polymarket le permettent ; ni l'autorisation ni le parcours ne sont garantis ici. |
 | Droits réels de la clé sur le serveur | **Tous** : ordres, **retraits et transferts de la totalité** des fonds et positions du compte. DTrader ne l'utilise que pour signer des ordres, mais une compromission du serveur exposerait tout le compte. | Ordres et annulations **uniquement**, **pas de retrait**. Une clé volée peut néanmoins trader à perte, dans la limite des fonds de ce compte. |
 | Révocation, expiration | Aucune expiration. Pas de révocation de la clé elle-même : c'est l'identité du compte. En cas de doute, il faut déplacer les fonds vous-même. | Expiration à 180 jours. Révocation par le propriétaire (`revokeSessionKey`), qui annule aussi les ordres ouverts de la clé. |
-| Visibilité des ordres et trades | Tous les ordres et trades du compte, y compris ceux passés sur le site avec ce même signer. `/cancel_all` est borné aux ordres DTrader. | Ordres et trades de la session key ; `listWalletOpenOrders` voit tous les signers du wallet. |
+| Visibilité des ordres et trades | Ordres ouverts : `listOpenOrders`, limité aux ordres passés avec les **identifiants API** de DTrader (`listWalletOpenOrders` est réservé aux Deposit Wallets). La vue n'est complète que si le compte n'a qu'un identifiant API (`fetchApiKeys`) ; sinon elle est marquée partielle et les soumissions sont refusées. Trades du signer propriétaire. `/cancel_all` est borné aux ordres DTrader. | Ordres et trades de la session key ; `listWalletOpenOrders` voit tous les signers du wallet. |
 | Étapes manuelles | 1. Exporter la clé du propriétaire depuis Polymarket, sur votre Mac (comptes e-mail/Google : export depuis les paramètres du compte). 2. La saisir **au clavier sur le serveur** (`set-secret.sh polymarket_signer_key`). 3. Vérifier `relation` = `OWNER_POLY_PROXY`. 4. Configurer `owner_eoa`. | 1. Créer le compte. 2. L'approvisionner. 3. Générer la session key sur le serveur. 4. L'autoriser avec la clé du propriétaire **du nouveau compte** et une Relayer API key, depuis votre Mac (script SDK : aucun parcours sur le site n'est documenté). 5. Configurer `session_key`. |
 | Coûts | Aucun abonnement. | Aucun abonnement connu. Les frais éventuels de dépôt ou de transfert dépendent de votre moyen d'approvisionnement. |
 | Fonds et positions existants | Utilisables directement : 69.68 pUSD et les positions actuelles, d'après l'instantané. | Ils **restent** sur le compte actuel : DTrader ne les voit pas et ne les gère pas, sauf transfert de votre part. Rien n'oblige à déplacer des positions. |
@@ -204,6 +204,13 @@ dtr docker compose exec -T api node dist/cli/admin.js status
 ```
 
 Si Polymarket constate un autre type de signer que `OWNER`, DTrader refuse le signer : `polymarket_signer` passe en erreur et DTrader reste en lecture publique.
+
+**Ordres ouverts et disponible, après activation.** Pour ce compte, le SDK n'offre que `listOpenOrders`, limité aux ordres passés avec les identifiants API de DTrader. `listWalletOpenOrders` est réservé aux Deposit Wallets : l'appeler sur ce compte produisait l'erreur `Wallet-wide orders require a Deposit Wallet.` (corrigé). DTrader compte alors les identifiants API du compte avec `fetchApiKeys`, en lecture seule :
+- un seul identifiant, celui de DTrader : vue complète, disponible certain ;
+- plusieurs identifiants, ou nombre illisible : vue **partielle**. Des ordres passés avec un autre identifiant (site, autre outil) peuvent être invisibles. `/balance` affiche alors « Disponible : au plus … (NON garanti) », et **toute nouvelle soumission est refusée** (`vue_ordres_incomplete`) ;
+- lecture impossible : engagement et disponible « INCONNUS », soumissions refusées.
+
+Constat sur votre compte réel : non vérifié ici ; le `/balance` après la mise à jour l'indiquera (nombre d'identifiants API et périmètre).
 
 **Retour arrière** : effacer la clé et désactiver le signer.
 
