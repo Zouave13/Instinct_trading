@@ -3,7 +3,8 @@ import type { Logger } from "../observability/logger.js";
 import type { Db } from "../persistence/db.js";
 import { lockKey, withTransaction } from "../persistence/db.js";
 import type { MarketDataPort, TradingPort } from "../polymarket/port.js";
-import type { UpstreamOrder, UpstreamTrade } from "../polymarket/types.js";
+import { isTransientUpstream } from "../polymarket/port.js";
+import type { PositionListing, UpstreamOrder, UpstreamTrade } from "../polymarket/types.js";
 import { activeStateFor, getOrderRow, recomputeOrder, transition, upsertFill } from "../services/ledger.js";
 import type { OrderRow, OrderState } from "../services/ledger.js";
 import type { Notifier } from "../services/notifier.js";
@@ -47,8 +48,28 @@ export class Reconciler {
       notifier: Notifier;
       logger: Logger;
       unknownAlertAfterSeconds: number;
+      /** Délais entre essais de lecture des positions pour un échec passager (défaut 5 s puis 15 s). */
+      positionsRetryDelaysMs?: number[];
     }
   ) {}
+
+  /**
+   * Lecture des positions pour l'instantané : réessais ESPACÉS et bornés, uniquement pour un échec amont passager
+   * (limite de débit, délai, transport, HTTP 429/5xx). Chaque échec est journalisé avec sa cause classée ; si tous
+   * les essais échouent, l'erreur remonte (santé « error », alerte). Aucune donnée n'est inventée entre-temps.
+   */
+  private async readPositionsWithRetry(wallet: string): Promise<PositionListing> {
+    const delays = this.deps.positionsRetryDelaysMs ?? [5_000, 15_000];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.deps.market.getPositions(wallet);
+      } catch (err) {
+        if (attempt >= delays.length || !isTransientUpstream(err)) throw err;
+        this.deps.logger.warn({ err, attempt: attempt + 1, retry_in_ms: delays[attempt] }, "instantané : lecture des positions en échec passager, nouvel essai");
+        await new Promise((r) => setTimeout(r, delays[attempt]));
+      }
+    }
+  }
 
   private get accountId() {
     return `live:${this.deps.trading.walletAddress.toLowerCase()}`;
@@ -254,7 +275,7 @@ export class Reconciler {
       bal.balanceBase,
       JSON.stringify(bal.allowances)
     ]);
-    const listing = await market.getPositions(trading.walletAddress);
+    const listing = await this.readPositionsWithRetry(trading.walletAddress);
     const positions = listing.positions;
     // Identifiants manquants (market_id) complétés depuis Gamma pour attribuer l'exposition par marché ; échec toléré.
     await enrichPositionMeta(db, market, positions, this.conditionCache);

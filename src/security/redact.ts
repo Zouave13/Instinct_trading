@@ -31,9 +31,7 @@ export function redactDeep(value: unknown, depth = 0): unknown {
   if (depth > 8) return "[depth]";
   if (typeof value === "string") return redactString(value);
   if (Array.isArray(value)) return value.map((v) => redactDeep(v, depth + 1));
-  if (value instanceof Error) {
-    return { name: value.name, message: redactString(value.message) };
-  }
+  if (value instanceof Error) return sanitizeError(value);
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
@@ -46,4 +44,72 @@ export function redactDeep(value: unknown, depth = 0): unknown {
     return out;
   }
   return value;
+}
+
+/**
+ * Erreur -> objet journalisable SANS SECRET. Liste blanche explicite : type, message et pile (masqués, bornés),
+ * champs diagnostiques primitifs (code, statut, opération…), classification amont (kind, http_status,
+ * retry_after_seconds, sdk_error), chaîne de causes (au plus 6 niveaux, assez pour une erreur réseau de fetch) et
+ * erreurs agrégées (au plus 3), même traitement. Aucune autre propriété n'est copiée : jamais d'objet
+ * requête/réponse, d'en-têtes ou de corps du SDK.
+ */
+const MAX_CAUSE_DEPTH = 6;
+const MAX_MESSAGE = 1000;
+const MAX_STACK_LINES = 8;
+const MAX_AGGREGATED = 3;
+const PRIMITIVE_FIELDS = ["code", "errno", "syscall", "status", "retryable", "retryAfter", "operation", "rule"] as const;
+const UPSTREAM_FIELDS = ["kind", "http_status", "retry_after_seconds", "sdk_error"] as const;
+
+function safePrimitive(v: unknown): string | number | boolean | null | undefined {
+  if (typeof v === "string") return redactString(v).slice(0, 200);
+  if (typeof v === "number" || typeof v === "boolean" || v === null) return v;
+  return undefined;
+}
+
+function pickUpstream(v: unknown): Record<string, unknown> | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const out: Record<string, unknown> = {};
+  for (const k of UPSTREAM_FIELDS) {
+    const p = safePrimitive((v as Record<string, unknown>)[k]);
+    if (p !== undefined) out[k] = p;
+  }
+  return out;
+}
+
+export function sanitizeError(e: Error, depth = 0): Record<string, unknown> {
+  const out: Record<string, unknown> = { type: e.name, message: redactString(String(e.message ?? "")).slice(0, MAX_MESSAGE) };
+  if (typeof e.stack === "string") out.stack = redactString(e.stack).split("\n").slice(0, MAX_STACK_LINES).join("\n");
+  const any = e as unknown as Record<string, unknown>;
+  for (const k of PRIMITIVE_FIELDS) {
+    const p = safePrimitive(any[k]);
+    if (p !== undefined) out[k] = p;
+  }
+  const upstream = pickUpstream(any.upstream);
+  if (upstream) out.upstream = upstream;
+  // Erreur DTrader : seuls les détails diagnostiques sont gardés (jamais un ordre ou un corps complet).
+  if (any.details && typeof any.details === "object") {
+    const d = any.details as Record<string, unknown>;
+    const kept: Record<string, unknown> = {};
+    const u = pickUpstream(d.upstream);
+    if (u) kept.upstream = u;
+    for (const k of ["rule", "operation"] as const) {
+      const p = safePrimitive(d[k]);
+      if (p !== undefined) kept[k] = p;
+    }
+    if (Object.keys(kept).length) out.details = kept;
+  }
+  // AggregateError (ex. échec de connexion sur plusieurs adresses) : les premières erreurs, même traitement.
+  if (Array.isArray(any.errors) && any.errors.length) {
+    out.errors = depth + 1 >= MAX_CAUSE_DEPTH
+      ? `[${any.errors.length} erreur(s) tronquée(s)]`
+      : any.errors.slice(0, MAX_AGGREGATED).map((x) => (x instanceof Error ? sanitizeError(x, depth + 1) : "[non-Error]"));
+  }
+  const cause = any.cause;
+  if (cause !== undefined) {
+    if (depth + 1 >= MAX_CAUSE_DEPTH) out.cause = "[cause tronquée]";
+    else if (cause instanceof Error) out.cause = sanitizeError(cause, depth + 1);
+    else if (typeof cause === "string") out.cause = redactString(cause).slice(0, 300);
+    else out.cause = "[cause non-Error]";
+  }
+  return out;
 }

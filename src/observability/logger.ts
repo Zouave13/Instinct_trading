@@ -1,5 +1,5 @@
 import pino from "pino";
-import { redactDeep, redactString } from "../security/redact.js";
+import { redactDeep, redactString, sanitizeError } from "../security/redact.js";
 
 export type Logger = pino.Logger;
 
@@ -22,7 +22,9 @@ export function createLogger(level: string, name: string, destination?: pino.Des
       censor: "[REDACTED]"
     },
     serializers: {
-      err: (err: unknown) => redactDeep(pino.stdSerializers.err(err as Error)),
+      // Sérialisation par liste blanche (sanitizeError) : diagnostics amont et causes conservés, secrets masqués,
+      // aucun objet requête/réponse du SDK. Le hook logMethod l'a déjà appliquée ; ce passage reste idempotent.
+      err: (err: unknown) => (err instanceof Error ? sanitizeError(err) : redactDeep(err)),
       req: (req: { method?: string; url?: string; id?: string }) => ({
         method: req.method,
         url: req.url ? redactString(req.url) : undefined,

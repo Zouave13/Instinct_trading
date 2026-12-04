@@ -119,6 +119,16 @@ Protections techniques conservées et documentées :
 - provenance, marché ouvert ;
 - barrière live.
 
+## Échecs de l'instantané live (`live_snapshot`) : journalisation et diagnostic (2026-12-04)
+
+Constat en production (63f4a6a) : `live_snapshot` en erreur quelques secondes après chaque démarrage du worker, rétabli au passage suivant (5 min) ; `GET /v1/positions` en 502 par intermittence. Les journaux ne montraient que « Lecture Polymarket impossible (positions) », sans cause.
+
+- **Défaut de journalisation corrigé** : le hook du logger réduisait toute erreur à `{name, message}` ; la classification amont et la chaîne de causes étaient perdues. Les erreurs passent désormais par une liste blanche (`sanitizeError`, `src/security/redact.ts`) : type, message et pile masqués et bornés, `code`/`status`/`operation`, `upstream {kind, http_status, retry_after_seconds, sdk_error}`, causes sur 6 niveaux au plus et 3 erreurs agrégées au plus. Jamais d'objet requête/réponse du SDK, d'en-têtes ni de corps. Tests avec le vrai logger et sa sortie JSON : `tests/unit/logging.test.ts`.
+- **Diagnostic de lecture** : `node dist/cli/positions-probe.js [essais=3] [intervalle_s=20]`. Même adaptateur, mêmes paramètres et délais que le worker, aucun signer ni base, essais bornés (1 à 5, 5 à 60 s d'écart). Un échec donne sa cause classée, plus le statut d'une requête brute vers la même URL publique (en-têtes en liste blanche : `retry-after`, `cf-ray`, `x-cache`…).
+- **Instantané** : la lecture des positions est réessayée 2 fois (après 5 s puis 15 s), seulement pour un échec passager (limite de débit, délai, transport, HTTP 429/5xx). Chaque échec est journalisé avec sa cause. Après 3 échecs, l'erreur remonte (santé « error », alerte) et aucun instantané n'est inventé. L'API (`GET /v1/positions`) ne réessaie pas : elle renvoie 502 avec la cause classée.
+- **Preuve disponible (bac à sable, pas le serveur)** : le diagnostic, lancé depuis le bac à sable de développement (sortie réseau partagée, pas l'IP du serveur), a obtenu 2 échecs sur 8 essais le 2026-12-04 (15:16 à 15:24 UTC). Les deux sont un HTTP 429 de la Data API sur `/v2/positions` : corps vide, sans `Retry-After`, en-tête `x-cache: Error from cloudfront`. La requête brute envoyée juste après a aussi reçu un 429. Les essais suivants, 20 s plus tard, ont réussi (23 lignes, environ 230 ms). Gamma et le CLOB répondaient normalement. Le SDK n'envoie aucun en-tête particulier. La limitation est donc passagère et propre à la Data API. Un `Retry-After` absent est désormais rapporté comme `retry_after_seconds: null`, et non plus `0`.
+- **À établir sur le serveur** : la cause réelle des échecs de production, via la journalisation corrigée (prochain démarrage du worker) et le diagnostic ci-dessus. Aucune limite de débit n'est supposée côté serveur sans cette preuve.
+
 ## Mise à jour au réveil (NON exécutée en production)
 
 Le `deploy.sh` en production (cfbb359) est l'ancienne version : on récupère d'abord le commit, pour que la **nouvelle** version du script s'exécute dès le départ. La sauvegarde est configurée avant la migration 0003 (ajout d'une colonne avec valeur par défaut, compatible avec l'ancien code en cas de retour arrière).

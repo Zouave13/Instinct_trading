@@ -86,7 +86,7 @@ export function wrapRead(err: unknown, what: string): never {
       cause: err
     });
   }
-  throw new UpstreamUnavailableError(`Lecture Polymarket impossible (${what})`, { cause: err, upstream: classifyUpstreamError(err) });
+  throw new UpstreamUnavailableError(`Lecture Polymarket impossible (${what})`, { cause: err, upstream: classifyUpstreamError(err), operation: what });
 }
 
 const DECIMAL_RE = /^\d+(\.\d+)?$/;
@@ -114,7 +114,7 @@ export function classifyUpstreamError(err: unknown): UpstreamErrorInfo {
   const base = { http_status: null, retry_after_seconds: null, sdk_error: name(chain[0]) } as const;
   for (const e of chain) {
     if (e instanceof RateLimitError) {
-      const r = Number(e.retryAfter);
+      const r = e.retryAfter === null || e.retryAfter === undefined ? Number.NaN : Number(e.retryAfter);
       return { ...base, kind: "rate_limited", http_status: 429, retry_after_seconds: Number.isFinite(r) && r >= 0 ? r : null, sdk_error: "RateLimitError" };
     }
     if (e instanceof RequestRejectedError) return { ...base, kind: "http_error", http_status: Number.isFinite(e.status) ? e.status : null, sdk_error: "RequestRejectedError" };

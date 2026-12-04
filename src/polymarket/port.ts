@@ -66,11 +66,22 @@ export type UpstreamErrorInfo = {
 
 export class UpstreamUnavailableError extends Error {
   readonly upstream: UpstreamErrorInfo | null;
-  constructor(message: string, options?: { cause?: unknown; upstream?: UpstreamErrorInfo }) {
+  /** Lecture concernée (ex. « positions », « balance »), pour le diagnostic. */
+  readonly operation: string | null;
+  constructor(message: string, options?: { cause?: unknown; upstream?: UpstreamErrorInfo; operation?: string }) {
     super(message, options);
     this.name = "UpstreamUnavailableError";
     this.upstream = options?.upstream ?? null;
+    this.operation = options?.operation ?? null;
   }
+}
+
+/** Échec amont passager (réessayer plus tard peut réussir) : limite de débit, délai, transport, HTTP 429/5xx. */
+export function isTransientUpstream(err: unknown): boolean {
+  if (!(err instanceof UpstreamUnavailableError) || !err.upstream) return false;
+  const u = err.upstream;
+  if (u.kind === "rate_limited" || u.kind === "timeout" || u.kind === "transport") return true;
+  return u.kind === "http_error" && u.http_status !== null && (u.http_status === 429 || u.http_status >= 500);
 }
 
 export type CancelOutcome = { canceled: string[]; notCanceled: Record<string, string> };

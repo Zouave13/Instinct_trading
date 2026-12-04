@@ -164,6 +164,9 @@ describe("ordres ouverts illisibles et classification des échecs amont", () => 
 
   it("classification sans secret : limite de débit, HTTP, délai dépassé (même enveloppé), réponse inattendue, inconnu", () => {
     expect(classifyUpstreamError(new RateLimitError("trop", { retryAfter: 3 }))).toMatchObject({ kind: "rate_limited", http_status: 429, retry_after_seconds: 3 });
+    // Sans Retry-After (cas constaté sur la Data API) : délai inconnu, jamais « 0 s ».
+    expect(classifyUpstreamError(new RateLimitError("trop", { retryAfter: null as never }))).toMatchObject({ kind: "rate_limited", retry_after_seconds: null });
+    expect(classifyUpstreamError(new RateLimitError("trop"))).toMatchObject({ kind: "rate_limited", retry_after_seconds: null });
     expect(classifyUpstreamError(new RequestRejectedError("indispo", { status: 503 }))).toMatchObject({ kind: "http_error", http_status: 503 });
     const abort = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
     expect(classifyUpstreamError(new TransportError("fetch failed", { cause: abort }))).toMatchObject({ kind: "timeout" });
