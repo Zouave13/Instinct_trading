@@ -529,7 +529,19 @@ export async function collectExposure(q: Queryable, accountId: string): Promise<
        FROM orders WHERE account_id = $1 AND validated_at IS NOT NULL`,
     [accountId]
   );
+  // Compte réel : fraîcheur et complétude du dernier instantané des positions (écrit par le worker toutes les 5 min).
+  let positionsSnapshot: ExposureState["positionsSnapshot"];
+  if (accountId.startsWith("live:")) {
+    const ps = await q.query<{ as_of: Date; listing_complete: boolean | null }>(
+      `SELECT as_of, COALESCE((details->>'listing_complete')::boolean, complete) AS listing_complete
+         FROM portfolio_snapshots WHERE account_id = $1 ORDER BY as_of DESC LIMIT 1`,
+      [accountId]
+    );
+    const r = ps.rows[0];
+    positionsSnapshot = { asOf: r ? r.as_of.toISOString() : null, listingComplete: r ? r.listing_complete : null };
+  }
   return {
+    ...(positionsSnapshot ? { positionsSnapshot } : {}),
     byMarket,
     byEvent,
     total,

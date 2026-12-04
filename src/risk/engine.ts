@@ -27,7 +27,15 @@ export type ExposureState = {
   ordersLastDay: number;
   /** Diagnostic des positions détenues : résolues exclues, coût inconnu (borne haute size × 1), sans marché attribué. */
   positions?: { resolvedExcluded: number; costUpperBound: number; unattributed: number };
+  /**
+   * Compte réel uniquement : dernier instantané des positions détenues (Data API) et complétude de sa liste.
+   * Absent en paper (le ledger fait foi).
+   */
+  positionsSnapshot?: { asOf: string | null; listingComplete: boolean | null };
 };
+
+/** Âge maximal de l'instantané des positions quand une limite d'exposition en dépend (3 cycles de 5 min). */
+export const POSITIONS_SNAPSHOT_MAX_AGE_SECONDS = 900;
 
 export type RiskInput = {
   config: RiskConfig;
@@ -54,6 +62,8 @@ export type RiskInput = {
     depthNotional: Dec;
   };
   secondsToEnd: number | null;
+  /** Horloge injectable (tests) ; défaut : Date.now(). */
+  nowMs?: number;
 };
 
 function v(code: ErrorCode, rule: string, message: string, details?: Record<string, unknown>): RiskViolation {
@@ -132,6 +142,25 @@ export function evaluateRisk(i: RiskInput): RiskResult {
   const cost = notional.plus(i.feePerShare.mul(i.quantity));
   if (L.max_order_notional !== DISABLED && notional.gt(L.max_order_notional)) {
     return v("limite_depassee", "max_order_notional", "Montant de l'ordre supérieur au maximum", { notional: notional.toFixed(), max: L.max_order_notional });
+  }
+  // Les limites d'exposition s'appuient sur les positions détenues : si l'une est active, leur instantané doit être
+  // récent ET complet (compte réel), sinon la limite est invérifiable et l'achat est refusé (jamais une exposition
+  // sous-estimée). Plafonds désactivés : l'achat ne dépend pas des positions (cash réel relu à la soumission).
+  const exposureLimitActive =
+    L.max_market_exposure !== DISABLED ||
+    L.max_event_exposure !== DISABLED ||
+    L.max_total_exposure !== DISABLED ||
+    config.correlated_groups.some((g) => (g.max_exposure ?? L.max_group_exposure) !== DISABLED);
+  const snap = i.exposure.positionsSnapshot;
+  if (exposureLimitActive && snap) {
+    const ageSeconds = snap.asOf ? ((i.nowMs ?? Date.now()) - Date.parse(snap.asOf)) / 1000 : null;
+    if (ageSeconds === null || ageSeconds > POSITIONS_SNAPSHOT_MAX_AGE_SECONDS || snap.listingComplete !== true) {
+      return v("donnees_perimees", "positions_snapshot", "Positions détenues non vérifiables (instantané absent, trop ancien ou liste incomplète) : limite d'exposition invérifiable", {
+        snapshot_as_of: snap.asOf,
+        listing_complete: snap.listingComplete,
+        max_age_seconds: POSITIONS_SNAPSHOT_MAX_AGE_SECONDS
+      });
+    }
   }
   const mkt = (i.exposure.byMarket.get(i.marketId) ?? new D(0)).plus(cost);
   if (L.max_market_exposure !== DISABLED && mkt.gt(L.max_market_exposure)) {

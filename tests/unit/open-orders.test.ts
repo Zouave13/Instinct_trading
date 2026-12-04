@@ -1,12 +1,12 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createSecureClient, UserInputError } from "@polymarket/client";
+import { createSecureClient, RateLimitError, RequestRejectedError, TransportError, UnexpectedResponseError, UserInputError } from "@polymarket/client";
 import { privateKey } from "@polymarket/client/viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
 import { DTraderError } from "../../src/domain/errors.js";
-import { restrictedSigner, SdkTrading, wrapRead } from "../../src/polymarket/sdk-adapter.js";
+import { classifyUpstreamError, restrictedSigner, SdkTrading, wrapRead } from "../../src/polymarket/sdk-adapter.js";
 import { deriveProxyWallet } from "../../src/polymarket/wallet-derivation.js";
 import { capturingLogger } from "../helpers/harness.js";
 
@@ -129,5 +129,46 @@ describe("normalisation des erreurs de lecture", () => {
     expect(caught).toBeInstanceOf(DTraderError);
     expect(caught).toMatchObject({ code: "operation_non_supportee", status: 422, retryable: false });
     expect((caught as Error).message).toContain("Wallet-wide orders require a Deposit Wallet.");
+  });
+});
+
+describe("ordres ouverts illisibles et classification des échecs amont", () => {
+  it("ordres ouverts au prix, à la taille ou au côté illisibles (acceptés tels quels par le schéma du SDK) : jamais comptés pour zéro, vue incomplète", async () => {
+    const { logger } = capturingLogger();
+    const t = await SdkTrading.create({
+      keyFile: keyFile(OWNER_KEY), walletAddress: PROXY, signerKind: "owner_eoa", logger,
+      fetchImpl: offline([], (u) => {
+        if (u.pathname === "/data/orders") {
+          return {
+            body: {
+              count: 5, limit: 100, next_cursor: "LTE=",
+              data: [
+                rawOpenOrder("0x" + "05".repeat(32)),
+                rawOpenOrder("0x" + "06".repeat(32), { price: "" }),
+                rawOpenOrder("0x" + "07".repeat(32), { price: "abc" }),
+                rawOpenOrder("0x" + "08".repeat(32), { original_size: "x" }),
+                rawOpenOrder("0x" + "09".repeat(32), { side: "HOLD" })
+              ]
+            }
+          };
+        }
+        if (u.pathname === "/auth/api-keys") return { body: { apiKeys: [TEST_CLOB_KEY_ID] } };
+        return undefined;
+      })
+    });
+    const view = await t.listOpenOrdersForRisk();
+    expect(view.complete).toBe(false);
+    expect(view.orders.map((o) => o.order_id)).toEqual(["0x" + "05".repeat(32)]);
+    expect(view.limits).toEqual(["4 ordre(s) ouvert(s) illisible(s) (prix, taille, côté ou asset absent) : engagement inconnu"]);
+  });
+
+  it("classification sans secret : limite de débit, HTTP, délai dépassé (même enveloppé), réponse inattendue, inconnu", () => {
+    expect(classifyUpstreamError(new RateLimitError("trop", { retryAfter: 3 }))).toMatchObject({ kind: "rate_limited", http_status: 429, retry_after_seconds: 3 });
+    expect(classifyUpstreamError(new RequestRejectedError("indispo", { status: 503 }))).toMatchObject({ kind: "http_error", http_status: 503 });
+    const abort = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+    expect(classifyUpstreamError(new TransportError("fetch failed", { cause: abort }))).toMatchObject({ kind: "timeout" });
+    expect(classifyUpstreamError(new TransportError("ECONNRESET"))).toMatchObject({ kind: "transport" });
+    expect(classifyUpstreamError(new UnexpectedResponseError("schéma"))).toMatchObject({ kind: "unexpected_response" });
+    expect(classifyUpstreamError(new Error("autre"))).toMatchObject({ kind: "unknown", http_status: null });
   });
 });

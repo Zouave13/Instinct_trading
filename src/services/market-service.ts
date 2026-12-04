@@ -24,7 +24,7 @@ export async function upstream<T>(p: Promise<T>): Promise<T> {
   try {
     return await p;
   } catch (err) {
-    if (err instanceof UpstreamUnavailableError) throw new DTraderError("upstream_indisponible", "Polymarket indisponible, réessayer plus tard", { cause: err });
+    if (err instanceof UpstreamUnavailableError) throw new DTraderError("upstream_indisponible", "Polymarket indisponible, réessayer plus tard", { cause: err, details: { upstream: err.upstream } });
     throw err;
   }
 }

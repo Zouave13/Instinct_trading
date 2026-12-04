@@ -119,14 +119,14 @@ export class AccountService {
     let externalCommitted: InstanceType<typeof D> | null = null;
     let externalCount: number | null = null;
     let view: OpenOrdersView | null = null;
-    let viewError: { code: string; message: string } | null = null;
+    let viewError: { code: string; message: string; upstream?: unknown } | null = null;
     try {
       view = await this.trading.listOpenOrdersForRisk();
       const ext = await externalOpenOrders(this.db, view.orders);
       externalCommitted = externalBuyCommitment(ext);
       externalCount = ext.length;
     } catch (err) {
-      if (err instanceof UpstreamUnavailableError) viewError = { code: "upstream_indisponible", message: "Ordres ouverts Polymarket indisponibles" };
+      if (err instanceof UpstreamUnavailableError) viewError = { code: "upstream_indisponible", message: "Ordres ouverts Polymarket indisponibles", upstream: err.upstream };
       else if (err instanceof DTraderError) viewError = { code: err.code, message: err.message };
       else throw err;
     }
@@ -170,7 +170,7 @@ export class AccountService {
         [acc.id]
       );
       const s = rows[0];
-      if (!s) throw new DTraderError("upstream_indisponible", "Solde Polymarket indisponible et aucun instantané");
+      if (!s) throw new DTraderError("upstream_indisponible", "Solde Polymarket indisponible et aucun instantané", { cause: err, details: { upstream: err.upstream } });
       return {
         account_id: acc.id,
         account_kind: "live",
@@ -255,7 +255,8 @@ export class AccountService {
       // Lecture publique (Data API v2) du wallet configuré : possible avec ou sans signer.
       listing = await this.market.getPositions(wallet);
     } catch (err) {
-      if (err instanceof UpstreamUnavailableError) throw new DTraderError("upstream_indisponible", "Positions Polymarket indisponibles");
+      // Cause conservée (journal, sans secret) et classée dans la réponse : jamais un « 502 » sans explication.
+      if (err instanceof UpstreamUnavailableError) throw new DTraderError("upstream_indisponible", "Positions Polymarket indisponibles", { cause: err, details: { upstream: err.upstream } });
       throw err;
     }
     // Enrichissement borné des identifiants manquants (market_id) depuis Gamma ; un échec n'empêche pas la lecture.

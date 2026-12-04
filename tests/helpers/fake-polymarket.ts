@@ -122,8 +122,11 @@ export class FakeMarketData implements MarketDataPort {
   conditionMarkets: NormalizedMarket[] = [];
   failConditionLookups = false;
   conditionLookups: string[][] = [];
+  /** Erreur amont précise à lever sur la lecture des positions (cause classée). */
+  positionsError: UpstreamUnavailableError | null = null;
   async getPositions() {
     this.check();
+    if (this.positionsError) throw this.positionsError;
     return { positions: this.positions, complete: this.positionsComplete, pages: 1 };
   }
   async getMarketsByConditionIds(ids: string[]) {
@@ -158,7 +161,9 @@ export class FakeTrading implements TradingPort {
   async getCollateralBalance(): Promise<BalanceAllowance> {
     return { balanceBase: this.collateralBase, allowances: {} };
   }
+  failConditional = false;
   async getConditionalBalance(assetId: string, _v: ProtocolVersion): Promise<BalanceAllowance> {
+    if (this.failConditional) throw new UpstreamUnavailableError("fake: solde conditionnel indisponible", { upstream: { kind: "timeout", http_status: null, retry_after_seconds: null, sdk_error: "TimeoutError" } });
     return { balanceBase: this.conditional.get(assetId) ?? "0", allowances: {} };
   }
   /** Ordres ouverts passés HORS DTrader (site Polymarket, autre outil) sur le même wallet. */

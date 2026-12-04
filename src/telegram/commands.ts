@@ -147,7 +147,11 @@ export class TelegramCommands {
     } catch (err) {
       if (err instanceof DTraderError) {
         // Source indisponible : ce n'est pas un refus métier ; aucune action n'a été effectuée.
-        if (UNAVAILABLE.has(err.code)) return `Indisponible (${err.code}) : ${err.message}\nAucune action effectuée. Réessayer plus tard.`;
+        if (UNAVAILABLE.has(err.code)) {
+          const up = (err.details?.upstream ?? null) as { kind?: string; http_status?: number | null; retry_after_seconds?: number | null } | null;
+          const cause = up?.kind ? ` [cause : ${up.kind}${up.http_status ? ` HTTP ${up.http_status}` : ""}${up.retry_after_seconds ? `, reprise dans ${up.retry_after_seconds} s` : ""}]` : "";
+          return `Indisponible (${err.code}) : ${err.message}${cause}\nAucune action effectuée. Réessayer plus tard.`;
+        }
         if (err.code === "operation_non_supportee") return `Non pris en charge pour ce compte (${err.code}) : ${err.message}\nAucune action effectuée.`;
         return `Refusé (${err.code}) : ${err.message}`;
       }

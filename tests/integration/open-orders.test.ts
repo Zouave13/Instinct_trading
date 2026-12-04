@@ -5,7 +5,7 @@ import { TelegramCommands } from "../../src/telegram/commands.js";
 import type { FakeTrading } from "../helpers/fake-polymarket.js";
 import type { Harness } from "../helpers/harness.js";
 import { makeHarness } from "../helpers/harness.js";
-import { auth, discover, orderBody, paperSetup } from "../helpers/scenario.js";
+import { auth, discover, liveSnapshot, orderBody, paperSetup } from "../helpers/scenario.js";
 
 const LIVE_ENV = { DTRADER_LIVE_ALLOWED: "true", ELIGIBILITY_ATTESTED: "true", ELIGIBILITY_DECLARED_COUNTRY: "NO" };
 const ext = (asset: string, price = "0.40", size = "20") => ({
@@ -31,6 +31,7 @@ describe("solde live et ordres ouverts selon le périmètre réel (faux CLOB, au
     token = (await paperSetup(h, { mode: "live" })).token;
     t.collateralBase = "69680880"; // 69.68088 pUSD
     t.externalOpen = [ext("9999")]; // BUY 20 @ 0.40 passé hors DTrader : 8 pUSD engagés
+    await liveSnapshot(h);
   }
   const balance = async () => (await h.app.inject({ method: "GET", url: "/v1/balance?account=live", headers: auth(token) })).json();
   async function telegram(text: string) {

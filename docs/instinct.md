@@ -195,6 +195,8 @@ Principe : un `client_order_id` désigne **une seule** décision, avec **un seul
 - `409 vue_ordres_incomplete` : les ordres ouverts du compte ne sont pas vérifiables en totalité. Soumission refusée, rien n'a été envoyé.
 - `422 operation_non_supportee` : lecture non prise en charge pour ce type de compte. Rien n'a été envoyé.
 - Seul un corps JSON portant `error.code` **et** `request_id` émane de DTrader. Un code HTTP seul ne prouve pas qu'aucun ordre n'a été soumis.
+- `502 upstream_indisponible` porte `error.details.upstream = { kind, http_status, retry_after_seconds, sdk_error }`. Valeurs de `kind` : `rate_limited`, `http_error`, `timeout`, `transport`, `unexpected_response`, `aborted`, `unknown`. Respecter `retry_after_seconds` s'il est fourni. Un `502` **sans** corps JSON de DTrader vient du proxy (API en redémarrage, par exemple) : il est ambigu pour un `POST /v1/order` (voir le tableau ci-dessus).
+- Positions et décisions : une vente relit en direct les parts détenues au CLOB, et une lecture impossible entraîne un refus. Les ordres ouverts du compte doivent être lisibles en totalité : un ordre au prix, à la taille ou au côté illisible rend la vue incomplète (`409 vue_ordres_incomplete`). Si une limite d'exposition est active, un achat exige un instantané des positions de moins de 15 min et complet, sinon `503 donnees_perimees` (`details.rule = "positions_snapshot"`). Avec les plafonds désactivés, l'achat ne dépend pas des positions.
 - Un ordre `unknown` peut devenir `open`, `filled`… ou être clos par l'administrateur après vérification par hash.
 - Lectures (`GET`) : réessayer avec un délai croissant si `retryable: true` (429, 502, 503).
 - `POST /v1/cancel` : rejouable sans risque (idempotent).

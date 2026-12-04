@@ -60,3 +60,12 @@ export function orderBody(ref: string, over: Record<string, unknown> = {}) {
     ...over
   };
 }
+
+/**
+ * Compte réel simulé : instantané initial des positions (comme le worker à son démarrage, puis toutes les 5 min).
+ * Sans lui, un achat live est refusé dès qu'une limite d'exposition est active (positions invérifiables).
+ */
+export async function liveSnapshot(h: Harness): Promise<void> {
+  const { Reconciler } = await import("../../src/workers/reconciler.js");
+  await new Reconciler({ db: h.db, trading: h.trading!, market: h.market, notifier: h.services.notifier, logger: h.logger, unknownAlertAfterSeconds: 60 }).snapshot();
+}

@@ -4,7 +4,7 @@ import { Reconciler } from "../../src/workers/reconciler.js";
 import type { FakeTrading } from "../helpers/fake-polymarket.js";
 import type { Harness } from "../helpers/harness.js";
 import { makeHarness, makePrincipal } from "../helpers/harness.js";
-import { auth, discover, orderBody, paperSetup } from "../helpers/scenario.js";
+import { auth, discover, orderBody, liveSnapshot, paperSetup } from "../helpers/scenario.js";
 
 const LIVE_ENV = { DTRADER_LIVE_ALLOWED: "true", ELIGIBILITY_ATTESTED: "true", ELIGIBILITY_DECLARED_COUNTRY: "NO" };
 
@@ -18,6 +18,7 @@ describe("ordres live (faux CLOB, aucun fonds réel)", () => {
     h = await makeHarness({ env, withTrading: true });
     t = h.trading!;
     token = (await paperSetup(h, { mode: "live" })).token;
+    await liveSnapshot(h);
     rec = new Reconciler({ db: h.db, trading: t, market: h.market, notifier: h.services.notifier, logger: h.logger, unknownAlertAfterSeconds: 1 });
   }
   afterEach(async () => h?.close());

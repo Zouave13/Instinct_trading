@@ -6,7 +6,7 @@ import { acquireWorkerLock, workerLockHeld } from "../../src/workers/lock.js";
 import type { FakeTrading } from "../helpers/fake-polymarket.js";
 import type { Harness } from "../helpers/harness.js";
 import { makeHarness, makePrincipal } from "../helpers/harness.js";
-import { auth, discover, orderBody, paperSetup } from "../helpers/scenario.js";
+import { auth, discover, orderBody, liveSnapshot, paperSetup } from "../helpers/scenario.js";
 
 const LIVE_ENV = { DTRADER_LIVE_ALLOWED: "true", ELIGIBILITY_ATTESTED: "true", ELIGIBILITY_DECLARED_COUNTRY: "NO" };
 
@@ -50,6 +50,7 @@ describe("robustesse : états, concurrence, exclusivité", () => {
       h = await makeHarness({ env: LIVE_ENV, withTrading: true });
       t = h.trading!;
       token = (await paperSetup(h, { mode: "live" })).token;
+      await liveSnapshot(h);
     }
     const post = (body: unknown) => h.app.inject({ method: "POST", url: "/v1/order", headers: auth(token), payload: body as object });
 

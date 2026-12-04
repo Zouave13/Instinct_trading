@@ -5,8 +5,12 @@ import {
   createSecureClient,
   OrderSide,
   RateLimitError,
+  RequestAbortedError,
   RequestRejectedError,
   SigningError,
+  TimeoutError,
+  TransportError,
+  UnexpectedResponseError,
   UserInputError,
   WalletType
 } from "@polymarket/client";
@@ -25,6 +29,7 @@ import type {
   MarketDataPort,
   OpenOrdersView,
   PostOrderOutcome,
+  UpstreamErrorInfo,
   PreparedOrder,
   TradingPort
 } from "./port.js";
@@ -81,7 +86,47 @@ export function wrapRead(err: unknown, what: string): never {
       cause: err
     });
   }
-  throw new UpstreamUnavailableError(`Lecture Polymarket impossible (${what})`, { cause: err });
+  throw new UpstreamUnavailableError(`Lecture Polymarket impossible (${what})`, { cause: err, upstream: classifyUpstreamError(err) });
+}
+
+const DECIMAL_RE = /^\d+(\.\d+)?$/;
+/** Ordre ouvert exploitable pour le risque : identifiant, asset, côté, prix et tailles explicitement publiés. */
+export function isReadableOpenOrder(raw: unknown): boolean {
+  const o = rec(raw);
+  const dec = (v: unknown) => (typeof v === "string" || typeof v === "number") && DECIMAL_RE.test(String(v));
+  const side = String(o.side ?? "").toUpperCase();
+  return Boolean(str(o.id)) && Boolean(str(o.assetId) ?? str(o.tokenId)) && (side === "BUY" || side === "SELL") && dec(o.price) && dec(o.originalSize) && dec(o.sizeMatched);
+}
+
+function orderListLimits(r: { complete: boolean; unreadable: number }): string[] {
+  if (r.complete) return [];
+  return r.unreadable > 0 ? [`${r.unreadable} ordre(s) ouvert(s) illisible(s) (prix, taille, côté ou asset absent) : engagement inconnu`] : [PARTIAL_PAGES];
+}
+
+/** Classe un échec de lecture d'après la chaîne de causes (types du SDK, statut HTTP) ; rien n'est supposé. */
+export function classifyUpstreamError(err: unknown): UpstreamErrorInfo {
+  const chain: unknown[] = [];
+  for (let e: unknown = err, i = 0; e && i < 8; i++) {
+    chain.push(e);
+    e = (e as { cause?: unknown }).cause;
+  }
+  const name = (e: unknown) => (e instanceof Error ? e.name : null);
+  const base = { http_status: null, retry_after_seconds: null, sdk_error: name(chain[0]) } as const;
+  for (const e of chain) {
+    if (e instanceof RateLimitError) {
+      const r = Number(e.retryAfter);
+      return { ...base, kind: "rate_limited", http_status: 429, retry_after_seconds: Number.isFinite(r) && r >= 0 ? r : null, sdk_error: "RateLimitError" };
+    }
+    if (e instanceof RequestRejectedError) return { ...base, kind: "http_error", http_status: Number.isFinite(e.status) ? e.status : null, sdk_error: "RequestRejectedError" };
+  }
+  // Un délai dépassé peut être enveloppé dans une erreur de transport : la cause la plus précise l'emporte.
+  if (chain.some((e) => e instanceof TimeoutError || name(e) === "TimeoutError")) return { ...base, kind: "timeout", sdk_error: "TimeoutError" };
+  for (const e of chain) {
+    if (e instanceof UnexpectedResponseError) return { ...base, kind: "unexpected_response", sdk_error: "UnexpectedResponseError" };
+    if (e instanceof RequestAbortedError) return { ...base, kind: "aborted", sdk_error: "RequestAbortedError" };
+    if (e instanceof TransportError) return { ...base, kind: "transport", sdk_error: "TransportError" };
+  }
+  return { ...base, kind: "unknown" };
 }
 
 async function firstPageItems<T>(paginated: unknown): Promise<T[]> {
@@ -510,10 +555,10 @@ export class SdkTrading implements TradingPort {
   async listOpenOrdersForRisk(): Promise<OpenOrdersView> {
     if (this.isDepositWallet) {
       const r = await this.collectOrders(() => this.client.listWalletOpenOrders!({}), "wallet_open_orders");
-      return { orders: r.orders, method: "listWalletOpenOrders", scope: "wallet", complete: r.complete, api_keys: null, limits: r.complete ? [] : [PARTIAL_PAGES] };
+      return { orders: r.orders, method: "listWalletOpenOrders", scope: "wallet", complete: r.complete, api_keys: null, limits: orderListLimits(r) };
     }
     const r = await this.collectOrders(() => this.client.listOpenOrders!({}), "open_orders");
-    const limits: string[] = r.complete ? [] : [PARTIAL_PAGES];
+    const limits: string[] = orderListLimits(r);
     let apiKeys: number | null = null;
     try {
       const keys = (await fetchApiKeys(this.client as never)).map(String);
@@ -541,14 +586,24 @@ export class SdkTrading implements TradingPort {
     }
   }
 
-  private async collectOrders(list: () => unknown, what: string): Promise<{ orders: UpstreamOrder[]; complete: boolean }> {
+  private async collectOrders(list: () => unknown, what: string): Promise<{ orders: UpstreamOrder[]; complete: boolean; unreadable: number }> {
     try {
       const orders: UpstreamOrder[] = [];
       const pag = list() as AsyncIterable<{ items: unknown[]; hasMore?: boolean; limitReached?: boolean }>;
       let pages = 0;
       let complete = true;
+      let unreadable = 0;
       for await (const page of pag) {
-        for (const o of page.items) orders.push(normalizeUpstreamOrder(o));
+        for (const o of page.items) {
+          // Un ordre dont le prix, les tailles, le côté ou l'asset ne sont pas lisibles n'est JAMAIS compté pour zéro :
+          // la vue devient incomplète (soumissions refusées, disponible non garanti).
+          if (!isReadableOpenOrder(o)) {
+            unreadable++;
+            complete = false;
+            continue;
+          }
+          orders.push(normalizeUpstreamOrder(o));
+        }
         pages++;
         if (page.limitReached) complete = false;
         if (page.hasMore && pages >= ORDERS_MAX_PAGES) {
@@ -556,7 +611,7 @@ export class SdkTrading implements TradingPort {
           break;
         }
       }
-      return { orders, complete };
+      return { orders, complete, unreadable };
     } catch (err) {
       wrapRead(err, what);
     }

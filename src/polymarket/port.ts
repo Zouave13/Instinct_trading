@@ -53,10 +53,23 @@ export class UncertainSubmissionError extends Error {
   }
 }
 
+/**
+ * Classification SANS SECRET de l'échec amont (aucune URL, aucun corps) : type d'erreur du SDK, statut HTTP et
+ * délai de reprise quand Polymarket les fournit. « unknown » si rien ne permet de conclure (jamais deviné).
+ */
+export type UpstreamErrorInfo = {
+  kind: "rate_limited" | "http_error" | "timeout" | "transport" | "unexpected_response" | "aborted" | "unknown";
+  http_status: number | null;
+  retry_after_seconds: number | null;
+  sdk_error: string | null;
+};
+
 export class UpstreamUnavailableError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
+  readonly upstream: UpstreamErrorInfo | null;
+  constructor(message: string, options?: { cause?: unknown; upstream?: UpstreamErrorInfo }) {
     super(message, options);
     this.name = "UpstreamUnavailableError";
+    this.upstream = options?.upstream ?? null;
   }
 }
 
