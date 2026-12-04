@@ -31,6 +31,7 @@ import type {
   NormalizedMarket,
   OrderBookSnapshot,
   ProtocolVersion,
+  PositionListing,
   ResolutionInfo,
   UpstreamOrder,
   UpstreamPosition,
@@ -49,6 +50,9 @@ const GEOBLOCK_URL = "https://polymarket.com/api/geoblock";
 type AnyRec = Record<string, unknown>;
 // Le SDK expose des types très précis (types « tagués ») ; l'adaptateur manipule des objets génériques.
 type LooseClient = Record<string, (...args: unknown[]) => unknown>;
+
+const POSITIONS_PAGE_SIZE = 500;
+const POSITIONS_MAX_PAGES = 20;
 
 function timeoutFetch(defaultTimeoutMs: number): typeof fetch {
   return async (input, init) => {
@@ -110,14 +114,17 @@ export function normalizePosition(raw: unknown): UpstreamPosition | null {
   return {
     asset_id: assetId,
     condition_id: str(p.conditionId),
+    event_id: str(p.eventId),
     size,
     avg_price: str(p.avgPrice),
     current_price: str(p.currentPrice),
     current_value: str(p.currentValue),
-    entry_cost: str(p.entryCostUsdc) ?? str(p.totalCostUsdc),
+    entry_cost: str(p.entryCostUsdc),
     entry_fees: str(p.entryFeesUsdc),
+    total_cost: str(p.totalCostUsdc),
     unrealized_pnl: str(p.unrealizedPnl),
     realized_pnl: str(p.realizedPnl),
+    total_pnl: str(p.totalPnl),
     status: str(p.status),
     redeemable: bool(p.redeemable),
     mergeable: bool(p.mergeable),
@@ -301,24 +308,48 @@ export class SdkMarketData implements MarketDataPort {
     }
   }
 
-  async getPositions(wallet: string): Promise<UpstreamPosition[]> {
+  /**
+   * Listing par défaut du Data API v2 (statut de requête OPEN) : toutes les positions DÉTENUES, ouvertes ou résolues
+   * non réclamées (gagnantes comme perdues ; constaté sur l'API réelle le 2026-12-04). Aucun filtre de prix.
+   * Pages de 500 (max 1000 côté API), au plus 20 pages : au-delà, complete = false (jamais une liste partielle silencieuse).
+   */
+  async getPositions(wallet: string): Promise<PositionListing> {
     try {
-      const out: UpstreamPosition[] = [];
-      const pag = this.client.listPositions!({ user: wallet, pageSize: 100 }) as AsyncIterable<{ items: unknown[] }>;
+      const positions: UpstreamPosition[] = [];
+      const pag = this.client.listPositions!({ user: wallet, pageSize: POSITIONS_PAGE_SIZE }) as AsyncIterable<{ items: unknown[]; hasMore?: boolean; limitReached?: boolean }>;
       let pages = 0;
+      let complete = true;
       for await (const page of pag) {
         for (const item of page.items) {
           const p = normalizePosition(item);
-          if (p) out.push(p);
+          if (p) positions.push(p);
+          else complete = false; // ligne illisible : la liste n'est pas complète
         }
-        if (++pages >= 20) {
-          this.logger.warn("positions tronquées à 20 pages");
+        pages++;
+        if (page.limitReached) complete = false;
+        if (page.hasMore && pages >= POSITIONS_MAX_PAGES) {
+          complete = false;
+          this.logger.warn({ pages }, "positions : limite de pagination atteinte, liste incomplète");
           break;
         }
       }
-      return out;
+      return { positions, complete, pages };
     } catch (err) {
       wrapRead(err, "positions");
+    }
+  }
+
+  async getMarketsByConditionIds(conditionIds: string[]): Promise<NormalizedMarket[]> {
+    const ids = [...new Set(conditionIds.filter((c) => /^0x[0-9a-fA-F]{64}$/.test(c)))];
+    const out: NormalizedMarket[] = [];
+    try {
+      for (let i = 0; i < ids.length; i += 20) {
+        const items = await firstPageItems<unknown>(this.client.listMarkets!({ conditionIds: ids.slice(i, i + 20), closed: "any", pageSize: 100 }));
+        for (const m of items) out.push(normalizeMarket(m));
+      }
+      return out;
+    } catch (err) {
+      wrapRead(err, "markets by condition_id");
     }
   }
 

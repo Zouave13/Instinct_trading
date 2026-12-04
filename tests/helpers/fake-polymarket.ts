@@ -116,8 +116,21 @@ export class FakeMarketData implements MarketDataPort {
     }
     return out;
   }
+  /** false : simule une pagination interrompue (liste incomplète). */
+  positionsComplete = true;
+  /** Marchés renvoyés par la recherche officielle par condition_id (en plus de `markets`). */
+  conditionMarkets: NormalizedMarket[] = [];
+  failConditionLookups = false;
+  conditionLookups: string[][] = [];
   async getPositions() {
-    return this.positions;
+    this.check();
+    return { positions: this.positions, complete: this.positionsComplete, pages: 1 };
+  }
+  async getMarketsByConditionIds(ids: string[]) {
+    this.conditionLookups.push(ids);
+    if (this.failConditionLookups) throw new UpstreamUnavailableError("fake: gamma indisponible");
+    const wanted = new Set(ids.map((x) => x.toLowerCase()));
+    return [...this.markets.values(), ...this.conditionMarkets].filter((m) => m.condition_id && wanted.has(m.condition_id.toLowerCase()));
   }
   async checkGeoblock() {
     return this.geoblock;

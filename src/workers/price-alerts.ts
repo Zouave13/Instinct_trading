@@ -16,7 +16,7 @@ export class PriceAlerts {
     const cfg = await getActiveRiskConfig(this.deps.db);
     const { rows } = await this.deps.db.query<{ asset_id: string }>(
       `SELECT DISTINCT asset_id FROM orders WHERE state IN ('validated','submitting','unknown','open','partially_filled')
-       UNION SELECT DISTINCT asset_id FROM position_snapshots
+       UNION SELECT DISTINCT asset_id FROM position_snapshots WHERE COALESCE(payload->>'status', '') <> 'REDEEMABLE'
        UNION SELECT asset_id FROM fills GROUP BY asset_id, account_id
              HAVING SUM(CASE WHEN side = 'buy' THEN quantity ELSE -quantity END) FILTER (WHERE settlement_status <> 'failed') > 0`
     );

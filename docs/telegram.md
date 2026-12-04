@@ -60,7 +60,7 @@ Seules les commandes structurées sont acceptées. Le texte libre est refusé, e
 | `/help` | aide et syntaxe exacte de chaque commande | — |
 | `/status` | mode, pause, version de la config de risque, signer, ordres incertains, santé des composants | — |
 | `/balance [paper\|live]` | solde (`[PAPER - fictif]` en paper ; « indisponible » plutôt qu'un faux chiffre) | — |
-| `/positions [paper\|live]` | positions | — |
+| `/positions [live\|paper] [ouvertes\|resolues\|a_reclamer\|toutes] [page]` | positions, 8 par page ; **ouvertes** par défaut (statut inconnu inclus et signalé) | — |
 | `/orders [active] [page]` | ordres (10 par page) : état, quantités exécutée et restante, commande `/track` prête à l'emploi | — |
 | `/fills [page]` | exécutions (10 par page) : « exécuté, règlement en cours / miné / RÉGLÉ / ÉCHOUÉ », frais, lien `/track` | — |
 | `/track <client_order_id\|order_uuid\|order_id>` | détail d'un ordre : état, quantités exécutée et restante, prix moyen, frais, exécutions par état de règlement, annulation, réconciliation, identifiants | — |
@@ -128,6 +128,13 @@ Pour toutes les commandes :
 2. `/search <sujet>`, puis `/market <market_id>` : issues `0 (= yes)` et `1 (= no)` avec leurs `asset_id`, extrait des règles.
 3. `/price <market_id> yes` et `/book <market_id> yes` : même asset que celui affiché par `/market`.
 4. `/balance`, `/positions` : chiffres réels avec leur source. « Indisponible » indique une lecture impossible, à distinguer d'une liste vide.
+5. `/positions` puis `/positions resolues`, `/positions a_reclamer`, `/positions toutes 2` : chaque ligne donne la question, l'outcome, les **parts** détenues, le prix moyen, le prix actuel, la valeur et le montant **investi** (en dollars, frais compris), le P&L publié, le statut et l'ID du marché (ou « ID marché inconnu » avec le slug si Gamma n'a pas pu être lu).
+
+**Positions : règles de classement.** Le statut publié par le Data API v2 décide, jamais le prix :
+- `OPEN` : ouverte, même à prix nul ;
+- `REDEEMABLE` : marché résolu, parts encore détenues ; gagnante (valeur > 0 : à réclamer), perdue (valeur 0 : rien à réclamer) ou valeur inconnue ;
+- toute autre valeur ou champ absent : « statut inconnu » (affiché dans la vue par défaut, jamais rangé arbitrairement).
+Constat sur l'API réelle (2026-12-04) : le filtre de requête `REDEEMABLE` renvoie aussi les positions perdues, contrairement à la documentation du SDK. DTrader lit donc la liste complète des positions détenues et classe lui-même chaque ligne. Une liste tronquée (pagination) est signalée « ATTENTION : liste incomplète ».
 5. `/orders`, `/fills` : une liste vide est correcte tant qu'aucun ordre n'a été passé par DTrader.
 
 ## 6. Notifications envoyées

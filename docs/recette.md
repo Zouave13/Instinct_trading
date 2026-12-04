@@ -8,7 +8,8 @@ Ce document distingue ce qui est **implémenté**, **testé** (tests automatisé
 | --- | --- | --- | --- | --- |
 | `GET /v1/ping`, `POST /v1/connection-test`, Bearer, 401 | oui | intégration ; conteneurs locaux | **401 sans jeton vérifié en HTTPS réel** ; Bearer non testé (Instinct en dernier) | test Instinct |
 | Recherche, marché, carnet, prix (`/v1/markets/search`, `/market`, `/book`, `/price`) | oui | intégration ; lecture réelle Polymarket depuis le développement | non | — |
-| Positions du compte avec la seule adresse (Data API **v2**) | oui | lecture réelle du compte communiqué, via le SDK (v2/positions, v2/value) | non | configurer `POLYMARKET_WALLET_ADDRESS` |
+| Positions du compte avec la seule adresse (Data API **v2**) : vues ouvertes / résolues / à réclamer / toutes, statut publié (jamais le prix), statut inconnu signalé, titres amont, ID de marché complété par Gamma (cache asset_meta + cache négatif borné), pagination réelle, liste incomplète signalée | oui | intégration (cache vide, titres amont, ouvertes/résolues, prix nul ouvert, statut inconnu, pagination, Gamma indisponible, liste tronquée) ; **réponse publique réelle du 2026-12-04** passée par le parseur du SDK et enrichie par Gamma réel : 2 ouvertes (marchés 679028 et 2363845), 21 résolues perdues, 23/23 marchés retrouvés | défaut constaté en production sur 2249d30 (20 lignes « marché ? ») ; correctif non déployé | déployer |
+| Exposition : positions détenues hors DTrader | résolues exclues ; ouvertes et statut inconnu comptées ; coût absent = borne haute (parts × 1 $) ; rattachement au marché par condition_id | intégration (refus d'un ordre qui dépasserait le plafond par marché à cause d'une position achetée sur le site) | non | — |
 | Cash pUSD du CLOB, allowances | oui | simulé | non | signer (selon le type de wallet) |
 | Type de wallet (`inspect-wallet.sh`) | oui | nœud Polygon simulé (EOA, Safe, Proxy, Deposit Wallet) ; profil réel lu | non | exécution depuis le serveur |
 | Ordres LIMIT live : signature, hash pré-calculé, POST unique, `unknown`, réconciliation | oui | faux CLOB ; signature hors ligne par le SDK réel (session key Deposit Wallet et EOA) | non | wallet et signer ; **aucun ordre réel n'a été passé** |
@@ -16,7 +17,7 @@ Ce document distingue ce qui est **implémenté**, **testé** (tests automatisé
 | Idempotence (`account_id`, `client_order_id`), 409, rejeu | oui | intégration (20 requêtes concurrentes, conflit, rejeu de refus) | — | — |
 | Réservations atomiques, vente à découvert interdite | oui | intégration (concurrence) | — | — |
 | Ordres ouverts **hors DTrader** comptés dans l'exposition et le cash engagé | oui | intégration (refus fonds/plafond, fail-closed si lecture impossible) | non | — |
-| Positions déjà détenues comptées dans l'exposition | oui (instantanés Data API, 5 min) | intégration | non | — |
+| Positions déjà détenues comptées dans l'exposition | oui (instantanés Data API, 5 min, avec un signer) | intégration depuis le 2026-12-04 (`tests/integration/positions.test.ts`) ; la mention « intégration » antérieure n'était couverte par aucun test : corrigé | non | — |
 | Reprise après crash (avant envoi, pendant soumission, réponse perdue) | oui | intégration | — | — |
 | Échéance des décisions (`decision_valid_until`) | oui | intégration | — | à utiliser côté Instinct |
 | Telegram : webhook signé, dédoublonnage, chat privé, IDs autorisés, menu, 429 | oui | faux client Telegram | **oui** : bot de production, IDs confirmés sur un message réel, webhook actif, réponses et alertes reçues | vérification commande par commande (docs/telegram.md §5) |

@@ -7,6 +7,7 @@ import type { UpstreamOrder, UpstreamTrade } from "../polymarket/types.js";
 import { activeStateFor, getOrderRow, recomputeOrder, transition, upsertFill } from "../services/ledger.js";
 import type { OrderRow, OrderState } from "../services/ledger.js";
 import type { Notifier } from "../services/notifier.js";
+import { ConditionLookupCache, enrichPositionMeta } from "../services/positions.js";
 import { setHealth } from "./health.js";
 
 type Settlement = "matched" | "mined" | "confirmed" | "retrying" | "failed";
@@ -37,6 +38,7 @@ const ENDED_STATUSES = new Set(["canceled", "cancelled", "canceled_market_resolv
  *  - un ordre « unknown » est recherché par son hash pré-calculé ; jamais resoumis.
  */
 export class Reconciler {
+  private readonly conditionCache = new ConditionLookupCache();
   constructor(
     private readonly deps: {
       db: Db;
@@ -244,15 +246,21 @@ export class Reconciler {
   /** Instantanés de solde et de positions (source : Polymarket), et valorisation du portefeuille. */
   async snapshot(): Promise<void> {
     const { db, trading, market } = this.deps;
+    // Même garantie que run() : l'instantané peut s'exécuter le premier au démarrage du worker.
+    await db.query(`INSERT INTO accounts (id, mode, wallet_address) VALUES ($1, 'live', $2) ON CONFLICT DO NOTHING`, [this.accountId, trading.walletAddress]);
     const bal = await trading.getCollateralBalance();
     await db.query(`INSERT INTO balance_snapshots (account_id, as_of, collateral_base, allowances, source) VALUES ($1, now(), $2, $3, 'clob_balance_allowance')`, [
       this.accountId,
       bal.balanceBase,
       JSON.stringify(bal.allowances)
     ]);
-    const positions = await market.getPositions(trading.walletAddress);
+    const listing = await market.getPositions(trading.walletAddress);
+    const positions = listing.positions;
+    // Identifiants manquants (market_id) complétés depuis Gamma pour attribuer l'exposition par marché ; échec toléré.
+    await enrichPositionMeta(db, market, positions, this.conditionCache);
     let value = new D(0);
-    let complete = true;
+    // Liste tronquée : instantané marqué incomplet (le seuil de perte journalière ne l'utilise pas).
+    let complete = listing.complete;
     await withTransaction(db, async (c) => {
       await c.query("DELETE FROM position_snapshots WHERE account_id = $1", [this.accountId]);
       for (const p of positions) {
@@ -266,7 +274,7 @@ export class Reconciler {
       const cash = new D(bal.balanceBase).div(1_000_000);
       await c.query(
         `INSERT INTO portfolio_snapshots (account_id, as_of, cash, positions_value, equity, complete, details) VALUES ($1, now(), $2, $3, $4, $5, $6)`,
-        [this.accountId, cash.toFixed(), value.toFixed(), cash.plus(value).toFixed(), complete, JSON.stringify({ source: "clob+data_api", positions: positions.length })]
+        [this.accountId, cash.toFixed(), value.toFixed(), cash.plus(value).toFixed(), complete, JSON.stringify({ source: "clob+data_api", positions: positions.length, listing_complete: listing.complete })]
       );
     });
   }

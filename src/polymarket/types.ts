@@ -118,17 +118,28 @@ export type Clarification = {
   posted_at: string | null;
 };
 
+/**
+ * Position publiée par le Data API v2 (champs absents = null, jamais inventés).
+ * Unités : `size` en PARTS détenues ; `entry_cost`, `entry_fees`, `total_cost`, `current_value` et P&L en DOLLARS (pUSD).
+ * `status` : statut de la LIGNE renvoyé par l'API (OPEN, REDEEMABLE, CLOSED) ; toute autre valeur = statut inconnu.
+ */
 export type UpstreamPosition = {
   asset_id: string;
   condition_id: string | null;
+  /** Identifiant d'événement Gamma publié par le Data API (même espace que les événements des marchés). */
+  event_id: string | null;
   size: string;
   avg_price: string | null;
   current_price: string | null;
   current_value: string | null;
+  /** Coût d'entrée hors frais (entry_cost_usdc). */
   entry_cost: string | null;
   entry_fees: string | null;
+  /** Coût total frais compris (total_cost_usdc). */
+  total_cost: string | null;
   unrealized_pnl: string | null;
   realized_pnl: string | null;
+  total_pnl: string | null;
   status: string | null;
   redeemable: boolean | null;
   mergeable: boolean | null;
@@ -139,6 +150,13 @@ export type UpstreamPosition = {
   outcome: string | null;
   outcome_index: number | null;
   end_date: string | null;
+};
+
+/** Liste complète (bornée) des positions d'un wallet ; complete = false si la pagination a été interrompue. */
+export type PositionListing = {
+  positions: UpstreamPosition[];
+  complete: boolean;
+  pages: number;
 };
 
 export type UpstreamOrder = {

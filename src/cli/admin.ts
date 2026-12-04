@@ -4,11 +4,13 @@ import { DTraderError } from "../domain/errors.js";
 import { createPrincipal, findPrincipalByName } from "../security/principals.js";
 import type { Principal } from "../security/principals.js";
 import type { Actor } from "../services/order-service.js";
+import type { PositionView } from "../services/positions.js";
+import { POSITION_VIEWS } from "../services/positions.js";
 
 /**
  * Administration locale par SSH (aucun token admin à créer, stocker ou coller) : mêmes services et mêmes
  * contrôles que l'API /v1/admin, avec un principal interne « cli-admin » sans token HTTP.
- *   status | live-gate | risk-get | risk-set [commentaire] (JSON sur l'entrée standard)
+ *   status | live-gate | diag | positions [ouvertes|resolues|a_reclamer|toutes] | risk-get | risk-set [commentaire] (JSON sur l'entrée standard)
  *   mode <read_only|paper|live> [--confirm ACTIVER-LIVE] | pause [raison] | resume | resolve-unknown <order_uuid>
  * Exemple : dtr docker compose exec -T api node dist/cli/admin.js risk-set "limites initiales" < risk.json
  */
@@ -66,6 +68,28 @@ try {
       };
       break;
     }
+    case "positions": {
+      // Lecture publique du wallet configuré (aucune clé) : compteurs par statut et lignes compactes.
+      const view = (rest[0] ?? "ouvertes") as PositionView;
+      if (!POSITION_VIEWS.includes(view)) throw new DTraderError("requete_invalide", `vue : ${POSITION_VIEWS.join(" | ")}`);
+      const r = (await s.accounts.positions("live", { view, limit: 100 })) as Record<string, unknown> & { positions: Record<string, unknown>[] };
+      out = {
+        status: r.status ?? null,
+        reason: r.reason ?? null,
+        view,
+        held_total: r.held_total ?? null,
+        counts: r.counts ?? null,
+        total_in_view: r.total_in_view ?? null,
+        complete: r.complete ?? null,
+        missing_market_id: r.missing_market_id ?? null,
+        enrichment: r.enrichment ?? null,
+        positions: r.positions.map(
+          (p) => `${p.status_label} | ${String(p.question ?? "?").slice(0, 70)} - ${String(p.outcome_label ?? "?")} | ${String(p.shares)} parts | valeur ${String(p.current_value ?? "n/d")} $ | investi ${String(p.invested_usd ?? "n/d")} $ | marché ${String(p.market_id ?? "inconnu")}`
+        ),
+        more: r.next_cursor ? "plus de 100 lignes : voir /v1/positions avec cursor" : null
+      };
+      break;
+    }
     case "risk-get":
       out = await s.admin.getRiskConfig();
       break;
@@ -99,7 +123,7 @@ try {
       out = await s.admin.resolveUnknownAsAbsent(actor, rest[0]);
       break;
     default:
-      throw new DTraderError("requete_invalide", "commande : status | live-gate | risk-get | risk-set | mode | pause | resume | resolve-unknown");
+      throw new DTraderError("requete_invalide", "commande : status | live-gate | diag | positions | risk-get | risk-set | mode | pause | resume | resolve-unknown");
   }
   console.log(JSON.stringify(out, null, 2));
 } catch (err) {

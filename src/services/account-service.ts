@@ -6,6 +6,17 @@ import type { MarketDataPort, TradingPort } from "../polymarket/port.js";
 import { UpstreamUnavailableError } from "../polymarket/port.js";
 import { externalBuyCommitment, externalOpenOrders, ledgerPositions, paperCash, presentOrder } from "./ledger.js";
 import type { OrderRow } from "./ledger.js";
+import type { PositionView } from "./positions.js";
+import {
+  ConditionLookupCache,
+  countByCategory,
+  decodePositionsCursor,
+  enrichPositionMeta,
+  inView,
+  loadAssetMeta,
+  paginate,
+  presentLivePosition
+} from "./positions.js";
 
 export type AccountSelector = "paper" | "live" | undefined;
 
@@ -33,6 +44,9 @@ export class AccountService {
     /** Adresse du wallet configurée (lecture publique des positions possible même sans signer). */
     private readonly configuredWallet: string | null = null
   ) {}
+
+  /** Cache négatif borné des condition_id introuvables (le cache positif est asset_meta). */
+  readonly conditionCache = new ConditionLookupCache();
 
   private get liveWallet(): string | null {
     return this.trading?.walletAddress ?? this.configuredWallet;
@@ -159,19 +173,27 @@ export class AccountService {
     }
   }
 
-  async positions(sel: AccountSelector) {
+  /**
+   * Positions. Live : listing Data API v2 des positions DÉTENUES, classées par statut publié (jamais par le prix),
+   * filtrées par vue (défaut « ouvertes »), paginées (limit, cursor). Paper : ledger DTrader, paginé (vue sans objet).
+   */
+  async positions(sel: AccountSelector, opts: { view?: PositionView; cursor?: string; limit?: number; offset?: number } = {}) {
     const acc = await this.resolveAccount(sel);
     const now = new Date().toISOString();
+    const view: PositionView = opts.view ?? "ouvertes";
+    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 100);
     if (acc.kind === "paper") {
+      const offset = opts.offset ?? decodePositionsCursor(opts.cursor, "paper");
       const pos = await ledgerPositions(this.db, acc.id!);
+      const { page, next_cursor } = paginate(pos, offset, limit, "paper");
       let mids: Record<string, string | null> = {};
       let marksAvailable = true;
       try {
-        mids = await this.market.getMidpoints(pos.map((p) => p.asset_id));
+        mids = await this.market.getMidpoints(page.map((p) => p.asset_id));
       } catch {
         marksAvailable = false;
       }
-      const meta = await this.meta(pos.map((p) => p.asset_id));
+      const meta = await this.meta(page.map((p) => p.asset_id));
       return {
         account_id: acc.id,
         account_kind: "paper",
@@ -180,7 +202,11 @@ export class AccountService {
         marks_source: marksAvailable ? "polymarket_clob_midpoint" : null,
         as_of: now,
         stale: false,
-        positions: pos.map((p) => {
+        view: null,
+        total_in_view: pos.length,
+        complete: true,
+        next_cursor,
+        positions: page.map((p) => {
           const mark = mids[p.asset_id] ?? null;
           const m = meta.get(p.asset_id);
           return {
@@ -191,41 +217,58 @@ export class AccountService {
             outcome_label: m?.outcome_label ?? null,
             question: m?.question ?? null,
             size: p.size.toFixed(),
+            shares: p.size.toFixed(),
             average_price: p.avg_price ? p.avg_price.toDecimalPlaces(6).toFixed() : null,
             cost_basis: p.cost_basis.toDecimalPlaces(6).toFixed(),
+            invested_usd: p.cost_basis.toDecimalPlaces(6).toFixed(),
             mark_price: mark,
             mark_value: mark ? p.size.mul(mark).toDecimalPlaces(6).toFixed() : null,
-            unrealized_pnl: mark ? p.size.mul(mark).minus(p.cost_basis).toDecimalPlaces(6).toFixed() : null
+            unrealized_pnl: mark ? p.size.mul(mark).minus(p.cost_basis).toDecimalPlaces(6).toFixed() : null,
+            category: "ouverte",
+            status_label: "ouverte (ledger paper)"
           };
         })
       };
     }
     const wallet = this.liveWallet;
     if (!wallet || !acc.id) {
-      return { account_id: null, account_kind: "live", simulated: false, source: null, as_of: null, stale: true, status: "unavailable", reason: "wallet_non_configure", positions: [] };
+      return { account_id: null, account_kind: "live", simulated: false, source: null, as_of: null, stale: true, status: "unavailable", reason: "wallet_non_configure", view, positions: [] };
     }
+    const offset = opts.offset ?? decodePositionsCursor(opts.cursor, view);
+    let listing;
     try {
       // Lecture publique (Data API v2) du wallet configuré : possible avec ou sans signer.
-      const list = await this.market.getPositions(wallet);
-      const meta = await this.meta(list.map((p) => p.asset_id));
-      return {
-        account_id: acc.id,
-        account_kind: "live",
-        simulated: false,
-        source: "polymarket_data_api",
-        as_of: now,
-        stale: false,
-        status: "ok",
-        note: "Le Data API peut avoir quelques secondes de retard sur le CLOB.",
-        positions: list.map((p) => {
-          const m = meta.get(p.asset_id);
-          return { ...p, asset_type: m?.asset_type ?? null, market_id: m?.market_id ?? null, event_id: m?.event_id ?? null };
-        })
-      };
+      listing = await this.market.getPositions(wallet);
     } catch (err) {
       if (err instanceof UpstreamUnavailableError) throw new DTraderError("upstream_indisponible", "Positions Polymarket indisponibles");
       throw err;
     }
+    // Enrichissement borné des identifiants manquants (market_id) depuis Gamma ; un échec n'empêche pas la lecture.
+    const enrichment = await enrichPositionMeta(this.db, this.market, listing.positions, this.conditionCache);
+    const meta = await loadAssetMeta(this.db, listing.positions.map((p) => p.asset_id), listing.positions.flatMap((p) => (p.condition_id ? [p.condition_id] : [])));
+    const all = listing.positions.map((p) => presentLivePosition(p, meta));
+    const selected = all.filter((p) => inView(view, p.category));
+    const { page, next_cursor } = paginate(selected, offset, limit, view);
+    return {
+      account_id: acc.id,
+      account_kind: "live",
+      simulated: false,
+      source: "polymarket_data_api",
+      as_of: now,
+      stale: false,
+      status: listing.complete ? "ok" : "degraded",
+      note: "Le Data API peut avoir quelques secondes de retard sur le CLOB. size/shares = parts détenues ; invested_usd = dollars investis (frais compris).",
+      view,
+      held_total: all.length,
+      counts: countByCategory(all.map((p) => p.category)),
+      total_in_view: selected.length,
+      complete: listing.complete,
+      incomplete_reason: listing.complete ? null : "pagination Polymarket interrompue ou ligne illisible : liste et totaux partiels",
+      missing_market_id: all.filter((p) => p.market_id === null).length,
+      enrichment,
+      next_cursor,
+      positions: page
+    };
   }
 
   private async meta(assetIds: string[]) {

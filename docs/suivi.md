@@ -26,7 +26,35 @@ Aucun ordre réel, aucune annulation réelle, aucun transfert ni approbation, au
 | Telegram : conditions changées avant `/confirm` ; Instinct : réponses non JSON 502/504 = issue ambiguë ; CI Compose avec chemins signer et callbacks déclarés | 8b0afdf | tests + CI |
 | Dépendances : `ws` forcé en 8.23.1 (GHSA-37g9-w4hg-h9qr, transitive via viem, non utilisée) | b5e1a24 | `npm audit --omit=dev` : 0 ; CI verte |
 | Telegram : priorités d'envoi (alerte > info > ordre), regroupement des rafales de notifications d'ordres ; test de charge isolé | b03bcff | 106 tests ; charge : invariants respectés (docs/recette.md) |
-| Sauvegarde pré-migration du déploiement dans le dossier copié hors serveur ; ce suivi | (commit suivant) | répétition de la mise à jour sur serveur simulé (voir ci-dessous) |
+| Sauvegarde pré-migration du déploiement dans le dossier copié hors serveur ; ce suivi | 2249d30 | répétition de la mise à jour sur serveur simulé ; **déployé en production** par l'utilisateur |
+| Positions live : chaîne Data API v2 -> statut -> enrichissement Gamma -> vues paginées, API et Telegram ; exposition | (commit suivant) | 123 tests ; réponse publique réelle passée par le parseur du SDK et Gamma réel |
+
+## Correctif positions live (2026-12-04)
+
+Défaut constaté en production sur 2249d30 : `/positions live` affichait 20 lignes, surtout à prix nul, toutes « marché ? ».
+
+- **Cause** :
+  - le listing par défaut du Data API v2 contient toutes les positions DÉTENUES, y compris les 21 positions résolues perdues (statut `REDEEMABLE`, valeur 0, 126,05 $ investis au total) ;
+  - Telegram tronquait à 20 lignes, ignorait le titre publié et n'affichait que `market_id`, que le Data API ne publie pas (seul asset_meta le fournissait, vide pour des achats faits sur le site).
+- **Identification** (réponse publique réelle, sans clé) :
+  - « Will François Hollande win the 2027 French presidential election? », No : 10,7526 parts à 0,9299, 10,03 $ investis, marché 679028, événement 79987 ;
+  - « Will James Talarico be TIME Person of the Year 2026? », No : 7,7922 parts à 0,7699, 6,01 $ investis, marché 2363845, événement 528018.
+- **Correctif** :
+  - classement par le statut publié, jamais par le prix ;
+  - vues ouvertes (défaut, statut inconnu inclus et signalé), résolues, à réclamer et toutes ;
+  - titres et outcome amont prioritaires ;
+  - ID de marché complété par Gamma (`listMarkets` par condition_id, marchés fermés compris), mis en cache dans asset_meta, avec un cache négatif borné (1 000 entrées, 15 min) et au plus 100 recherches par lecture ;
+  - pagination réelle (API : `limit` et `cursor` ; Telegram : 8 par page) ;
+  - liste tronquée signalée ;
+  - parts et dollars investis distingués ;
+  - `admin.js positions [vue]` pour le diagnostic serveur.
+- **Risque** :
+  - positions résolues exclues de l'exposition (plus de risque de marché) ;
+  - positions ouvertes ou au statut inconnu comptées ;
+  - coût non publié = borne haute (parts × 1 $) ;
+  - position achetée hors DTrader rattachée au marché par condition_id ;
+  - le marché et le prix ne surveillent plus les positions déjà résolues (sinon, 21 notifications « marché résolu » d'un coup).
+- **Écart de documentation constaté** : le filtre de requête `REDEEMABLE` renvoie aussi les positions perdues (le SDK annonce « gagnantes seulement »). DTrader ne s'appuie pas sur ce filtre.
 
 ## Mise à jour au réveil (NON exécutée en production)
 

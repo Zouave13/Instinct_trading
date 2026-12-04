@@ -6,7 +6,7 @@ import type {
   ProtocolVersion,
   ResolutionInfo,
   UpstreamOrder,
-  UpstreamPosition,
+  PositionListing,
   UpstreamTrade
 } from "./types.js";
 
@@ -20,7 +20,10 @@ export interface MarketDataPort {
   getOrderBook(assetId: string): Promise<OrderBookSnapshot | null>;
   getLastTradePrice(assetId: string): Promise<{ price: string; side: "buy" | "sell" } | null>;
   getMidpoints(assetIds: string[]): Promise<Record<string, string | null>>;
-  getPositions(wallet: string): Promise<UpstreamPosition[]>;
+  /** Positions DÉTENUES (listing Data API v2 par défaut : ouvertes + résolues non réclamées), toutes pages, bornées. */
+  getPositions(wallet: string): Promise<PositionListing>;
+  /** Marchés officiels (Gamma) par condition_id, ouverts ou fermés : enrichissement des positions sans métadonnées. */
+  getMarketsByConditionIds(conditionIds: string[]): Promise<NormalizedMarket[]>;
   checkGeoblock(): Promise<GeoblockResult>;
 }
 

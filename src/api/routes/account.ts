@@ -3,6 +3,7 @@ import { z } from "zod";
 import { DTraderError } from "../../domain/errors.js";
 import type { AppDeps } from "../app.js";
 import { requireScope } from "../auth.js";
+import { POSITION_VIEWS } from "../../services/positions.js";
 import { parseInput } from "../validation.js";
 
 const AccountQuery = z.object({ account: z.enum(["paper", "live"]).optional() }).strict();
@@ -17,6 +18,14 @@ const ListQuery = z
   })
   .strict();
 const FillsQuery = ListQuery.omit({ state: true });
+const PositionsQuery = z
+  .object({
+    account: z.enum(["paper", "live"]).optional(),
+    view: z.enum(POSITION_VIEWS).default("ouvertes"),
+    cursor: z.string().max(200).optional(),
+    limit: z.coerce.number().int().min(1).max(100).default(50)
+  })
+  .strict();
 const EventsQuery = z
   .object({
     after: z.string().regex(/^\d{1,19}$/).optional(),
@@ -38,8 +47,8 @@ export function registerAccountRoutes(app: FastifyInstance, deps: AppDeps): void
   });
   app.get("/positions", async (req) => {
     requireScope(req, "read");
-    const q = parseInput(AccountQuery, req.query, "paramètres");
-    return { ...(await s.accounts.positions(q.account)), request_id: String(req.id) };
+    const q = parseInput(PositionsQuery, req.query, "paramètres");
+    return { ...(await s.accounts.positions(q.account, { view: q.view, limit: q.limit, ...(q.cursor ? { cursor: q.cursor } : {}) })), request_id: String(req.id) };
   });
   app.get("/orders", async (req) => {
     requireScope(req, "read");

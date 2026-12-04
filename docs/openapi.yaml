@@ -313,10 +313,20 @@ paths:
     get:
       operationId: getPositions
       tags: [compte]
-      summary: Positions (ledger paper ou Data API Polymarket pour le live).
+      summary: Positions (ledger paper ou Data API Polymarket pour le live), par vue et paginées.
+      description: |
+        Live : positions DÉTENUES du wallet configuré (Data API v2), classées par le statut publié, jamais par le prix :
+        `ouverte` (OPEN, même à prix nul), `resolue_a_reclamer` / `resolue_perdue` / `resolue_valeur_inconnue` (REDEEMABLE),
+        `statut_inconnu` (toute autre valeur). Vue par défaut `ouvertes` (inclut le statut inconnu, signalé).
+        `size`/`shares` = parts détenues ; `invested_usd` = dollars investis frais compris (total_cost, sinon entry_cost).
+        Un champ non publié vaut null (jamais 0). `complete: false` signale une liste tronquée (totaux partiels).
+        Paper : ledger DTrader, paginé ; `view` sans objet.
       x-required-scope: read
       parameters:
         - $ref: "#/components/parameters/AccountSelector"
+        - { name: view, in: query, required: false, schema: { type: string, enum: [ouvertes, resolues, a_reclamer, toutes], default: ouvertes } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: cursor, in: query, required: false, description: "next_cursor de la page précédente, pour la même vue", schema: { type: string, maxLength: 200 } }
       responses:
         "200":
           description: Positions.
@@ -335,6 +345,15 @@ paths:
                   stale: { type: boolean }
                   status: { type: string }
                   reason: { type: string }
+                  view: { type: [string, "null"], enum: [ouvertes, resolues, a_reclamer, toutes, null] }
+                  held_total: { type: integer, description: "Positions détenues (toutes vues), live" }
+                  counts: { type: object, additionalProperties: { type: integer }, description: "Nombre de positions par catégorie" }
+                  total_in_view: { type: integer }
+                  complete: { type: boolean, description: "false : pagination Polymarket interrompue ou ligne illisible" }
+                  incomplete_reason: { type: [string, "null"] }
+                  missing_market_id: { type: integer, description: "Positions sans ID de marché Gamma (enrichissement indisponible)" }
+                  enrichment: { type: object, additionalProperties: true }
+                  next_cursor: { type: [string, "null"] }
                   positions: { type: array, items: { $ref: "#/components/schemas/Position" } }
                   request_id: { $ref: "#/components/schemas/RequestId" }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -1265,6 +1284,11 @@ components:
         outcome_label: { type: [string, "null"] }
         question: { type: [string, "null"] }
         size: { $ref: "#/components/schemas/Decimal" }
+        shares: { $ref: "#/components/schemas/Decimal" }
+        invested_usd: { $ref: "#/components/schemas/NullableDecimal" }
+        category: { type: string, enum: [ouverte, resolue_a_reclamer, resolue_perdue, resolue_valeur_inconnue, fermee, statut_inconnu] }
+        status_label: { type: string }
+        status: { type: [string, "null"], description: "Statut brut publié par le Data API (live)" }
         average_price: { $ref: "#/components/schemas/NullableDecimal" }
         cost_basis: { $ref: "#/components/schemas/NullableDecimal" }
         mark_price: { $ref: "#/components/schemas/NullableDecimal" }

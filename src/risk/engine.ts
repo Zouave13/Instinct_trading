@@ -24,6 +24,8 @@ export type ExposureState = {
   activeOrders: number;
   ordersLastMinute: number;
   ordersLastDay: number;
+  /** Diagnostic des positions détenues : résolues exclues, coût inconnu (borne haute size × 1), sans marché attribué. */
+  positions?: { resolvedExcluded: number; costUpperBound: number; unattributed: number };
 };
 
 export type RiskInput = {

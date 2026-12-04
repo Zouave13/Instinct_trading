@@ -4,6 +4,7 @@ import type { Queryable } from "../persistence/db.js";
 import type { UpstreamOrder } from "../polymarket/types.js";
 import type { ExposureState } from "../risk/engine.js";
 import type { Notifier } from "./notifier.js";
+import { carriesMarketRisk, classifyPosition } from "./positions.js";
 
 export const ACTIVE_STATES = ["validated", "submitting", "unknown", "open", "partially_filled"] as const;
 export const TERMINAL_STATES = ["filled", "cancelled", "expired", "rejected"] as const;
@@ -467,16 +468,54 @@ export async function collectExposure(q: Queryable, accountId: string): Promise<
   const ledger = await ledgerPositions(q, accountId);
   const perAsset = new Map<string, { cost: Dec; market: string | null; event: string | null }>();
   for (const p of ledger) perAsset.set(p.asset_id, { cost: p.cost_basis, market: p.market_id, event: p.event_id });
-  const snaps = await q.query<{ asset_id: string; size: string; entry_cost: string | null; market_id: string | null; event_id: string | null }>(
-    `SELECT s.asset_id, s.size, s.payload->>'entry_cost' AS entry_cost, m.market_id, m.event_id
-       FROM position_snapshots s LEFT JOIN asset_meta m ON m.asset_id = s.asset_id WHERE s.account_id = $1`,
+  // Instantané Data API (toutes les positions détenues). Attribution au marché : asset_meta de l'asset, sinon de tout
+  // asset du même condition_id (un ordre exige une découverte, qui enregistre tous les outcomes de son marché : un
+  // ordre sur un marché déjà détenu hors DTrader retrouve donc toujours cette position). Événement : asset_meta, sinon
+  // l'event_id publié par le Data API.
+  const snaps = await q.query<{ asset_id: string; size: string; payload: Record<string, unknown>; market_id: string | null; event_id: string | null }>(
+    `SELECT s.asset_id, s.size::text AS size, s.payload,
+            COALESCE(m.market_id, mc.market_id) AS market_id,
+            COALESCE(m.event_id, NULLIF(s.payload->>'event_id', ''), mc.event_id) AS event_id
+       FROM position_snapshots s
+       LEFT JOIN asset_meta m ON m.asset_id = s.asset_id
+       LEFT JOIN LATERAL (SELECT a.market_id, a.event_id FROM asset_meta a
+                           WHERE s.condition_id IS NOT NULL AND lower(a.condition_id) = lower(s.condition_id)
+                           ORDER BY a.updated_at DESC LIMIT 1) mc ON true
+      WHERE s.account_id = $1`,
     [accountId]
   );
+  let resolvedExcluded = 0;
+  let costUpperBound = 0;
+  let unattributed = 0;
+  const num = (v: unknown) => (typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v) ? new D(v) : null);
   for (const s of snaps.rows) {
-    const cost = s.entry_cost && /^-?\d+(\.\d+)?$/.test(s.entry_cost) ? D.max(new D(s.entry_cost), 0) : new D(0);
+    const payload = s.payload ?? {};
+    const category = classifyPosition({
+      status: typeof payload.status === "string" ? payload.status : null,
+      current_value: typeof payload.current_value === "string" ? payload.current_value : null
+    });
+    // Marché résolu : plus aucun risque de marché (gain ou perte figés) ; ouverte ou statut inconnu : comptée.
+    if (!carriesMarketRisk(category)) {
+      resolvedExcluded++;
+      perAsset.delete(s.asset_id);
+      continue;
+    }
+    const known = [num(payload.total_cost), num(payload.entry_cost)].filter((x): x is Dec => x !== null);
+    let cost: Dec;
+    if (known.length > 0) cost = D.max(D.max(...known), 0);
+    else {
+      // Coût non publié : borne haute prudente, une part coûte au plus 1 pUSD (jamais 0 par défaut).
+      cost = D.max(new D(s.size), 0);
+      costUpperBound++;
+    }
+    if (!s.market_id) unattributed++;
     const cur = perAsset.get(s.asset_id);
     if (!cur) perAsset.set(s.asset_id, { cost, market: s.market_id, event: s.event_id });
-    else if (cost.gt(cur.cost)) cur.cost = cost;
+    else {
+      if (cost.gt(cur.cost)) cur.cost = cost;
+      cur.market ??= s.market_id;
+      cur.event ??= s.event_id;
+    }
   }
   for (const v of perAsset.values()) {
     add(byMarket, v.market, v.cost);
@@ -498,7 +537,8 @@ export async function collectExposure(q: Queryable, accountId: string): Promise<
     reservedSharesByAsset,
     activeOrders: active.rows.length,
     ordersLastMinute: Number(freq.rows[0]!.minute),
-    ordersLastDay: Number(freq.rows[0]!.day)
+    ordersLastDay: Number(freq.rows[0]!.day),
+    positions: { resolvedExcluded, costUpperBound, unattributed }
   };
 }
 

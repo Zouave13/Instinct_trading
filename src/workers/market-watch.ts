@@ -14,6 +14,7 @@ export class MarketWatch {
     const { rows } = await db.query<{ market_id: string }>(
       `SELECT DISTINCT market_id FROM orders WHERE state IN ('validated','submitting','unknown','open','partially_filled')
        UNION SELECT DISTINCT m.market_id FROM position_snapshots s JOIN asset_meta m ON m.asset_id = s.asset_id
+                WHERE COALESCE(s.payload->>'status', '') <> 'REDEEMABLE'
        UNION SELECT DISTINCT market_id FROM fills WHERE market_id IS NOT NULL AND matched_at > now() - interval '60 days'`
     );
     let events = 0;
