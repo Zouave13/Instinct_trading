@@ -47,9 +47,29 @@ try {
       // Diagnostic compact, sans secret : mode, santé des composants, files, ordres incertains.
       const q = async (sql: string) => (await rt.db.query(sql)).rows;
       const st = await s.status();
+      // Vue des ordres ouverts du compte réel (lecture authentifiée seulement ; aucune écriture chez Polymarket).
+      let account: unknown = null;
+      try {
+        const b = (await s.accounts.balance("live")) as Record<string, unknown>;
+        const v = b.open_orders_view as { complete?: boolean; api_keys?: number | null; method?: string } | null | undefined;
+        account = {
+          status: b.status ?? null,
+          collateral: b.collateral ?? null,
+          available: b.available ?? null,
+          available_certainty: b.available_certainty ?? null,
+          open_orders: v ? { method: v.method, complete: v.complete, api_keys: v.api_keys } : (b.open_orders_error ?? null)
+        };
+      } catch (err) {
+        account = { error: err instanceof DTraderError ? err.code : "erreur" };
+      }
       out = {
         mode: st.mode,
         paused: st.paused,
+        agent_suspension: (st as { agent_suspension?: unknown }).agent_suspension ?? null,
+        policy: (st as { policy?: { version: number; summary: string; business_limits_active: string[]; technical: unknown } }).policy ?? null,
+        eligibility: (st as { eligibility?: unknown }).eligibility ?? null,
+        signer: { configured: (st as { polymarket?: { signer_configured?: boolean } }).polymarket?.signer_configured ?? null, kind: st.signer_kind ?? null },
+        live_account: account,
         live_submission: st.live_submission,
         components: (await q(`SELECT component || ' : ' || status || ' (mis à jour il y a ' || round(EXTRACT(EPOCH FROM now() - updated_at))::int || ' s)' AS l
                                  FROM component_health ORDER BY component`)).map((r) => (r as { l: string }).l),
