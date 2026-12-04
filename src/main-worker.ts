@@ -45,7 +45,10 @@ lockClient.on("end", () => {
 const timers: NodeJS.Timeout[] = [];
 const running = new Set<Promise<unknown>>();
 
-function every(name: string, seconds: number, fn: () => Promise<unknown>, runAtStart = true) {
+/** Démarrage étalé (min + jitter) des tâches qui lisent Polymarket : pas de rafale de lectures au démarrage. */
+const staggerMs = (minSeconds: number, spreadSeconds: number) => Math.round((minSeconds + Math.random() * spreadSeconds) * 1000);
+
+function every(name: string, seconds: number, fn: () => Promise<unknown>, runAtStart = true, startDelayMs = 0) {
   let busy = false;
   let failed = false;
   const tick = () => {
@@ -70,7 +73,10 @@ function every(name: string, seconds: number, fn: () => Promise<unknown>, runAtS
     running.add(p);
   };
   timers.push(setInterval(tick, seconds * 1000));
-  if (runAtStart) tick();
+  if (runAtStart) {
+    if (startDelayMs > 0) timers.push(setTimeout(tick, startDelayMs));
+    else tick();
+  }
 }
 
 // Reprise après arrêt : aucune resoumission.
@@ -82,15 +88,20 @@ every("paper_engine", config.WORKER_RECONCILE_INTERVAL_SECONDS, async () => {
   await paper.tick();
   await setHealth(db, "paper_engine", "ok");
 });
-every("paper_portfolio", 300, () => snapshotPaperPortfolio(db, rt.marketData));
+every("paper_portfolio", 300, () => snapshotPaperPortfolio(db, rt.marketData), true, staggerMs(10, 10));
 
 if (rt.trading) {
-  const reconciler = new Reconciler({ db, trading: rt.trading, market: rt.marketData, notifier: services.notifier, logger, unknownAlertAfterSeconds: config.UNKNOWN_ORDER_ALERT_AFTER_SECONDS });
+  // Même lecteur de positions que l'API et Telegram de ce processus (mutualisation), coordonné avec l'API par la base.
+  const reconciler = new Reconciler({
+    db, trading: rt.trading, market: rt.marketData, notifier: services.notifier, logger, unknownAlertAfterSeconds: config.UNKNOWN_ORDER_ALERT_AFTER_SECONDS,
+    positions: services.positionsReader
+  });
   every("reconciler", config.WORKER_RECONCILE_INTERVAL_SECONDS, () => reconciler.run());
+  // Premier instantané 20 à 35 s après le démarrage (et non pendant la rafale initiale), puis toutes les 5 min.
   every("live_snapshot", 300, async () => {
     await reconciler.snapshot();
     await setHealth(db, "live_snapshot", "ok");
-  });
+  }, true, staggerMs(20, 15));
 } else {
   await setHealth(db, "reconciler", "disabled", { reason: "signer non configuré" });
 }
@@ -99,12 +110,12 @@ const alerts = new PriceAlerts({ db, market: rt.marketData, notifier: services.n
 every("price_alerts", config.WORKER_PRICE_SAMPLE_INTERVAL_SECONDS, async () => {
   const r = await alerts.run();
   await setHealth(db, "price_alerts", "ok", r);
-});
+}, true, staggerMs(5, 5));
 const watch = new MarketWatch({ db, market: rt.marketData, notifier: services.notifier, logger });
 every("market_watch", 300, async () => {
   const r = await watch.run();
   await setHealth(db, "market_watch", "ok", r);
-});
+}, true, staggerMs(40, 20));
 
 every("noon_report", 60, async () => {
   const r = await maybeSendNoonReport(db, services);

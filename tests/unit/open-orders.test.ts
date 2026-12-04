@@ -6,7 +6,7 @@ import { privateKey } from "@polymarket/client/viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
 import { DTraderError } from "../../src/domain/errors.js";
-import { classifyUpstreamError, restrictedSigner, SdkTrading, wrapRead } from "../../src/polymarket/sdk-adapter.js";
+import { classifyUpstreamError, restrictedSigner, SdkMarketData, SdkTrading, wrapRead } from "../../src/polymarket/sdk-adapter.js";
 import { deriveProxyWallet } from "../../src/polymarket/wallet-derivation.js";
 import { capturingLogger } from "../helpers/harness.js";
 
@@ -173,5 +173,23 @@ describe("ordres ouverts illisibles et classification des échecs amont", () => 
     expect(classifyUpstreamError(new TransportError("ECONNRESET"))).toMatchObject({ kind: "transport" });
     expect(classifyUpstreamError(new UnexpectedResponseError("schéma"))).toMatchObject({ kind: "unexpected_response" });
     expect(classifyUpstreamError(new Error("autre"))).toMatchObject({ kind: "unknown", http_status: null });
+  });
+});
+
+describe("lecture des positions : un seul niveau de réessai (aucun réessai du SDK)", () => {
+  it("HTTP 429 sans Retry-After (comme en production) : UNE seule requête, cause classée ; pages de 500", async () => {
+    const urls: string[] = [];
+    const fetch429 = (async (input: string | URL | Request) => {
+      urls.push(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      return new Response("", { status: 429 });
+    }) as typeof fetch;
+    const { logger } = capturingLogger();
+    const market = new SdkMarketData(logger, { fetchImpl: fetch429 });
+    await expect(market.getPositions(PROXY)).rejects.toMatchObject({
+      operation: "positions",
+      upstream: { kind: "rate_limited", http_status: 429, retry_after_seconds: null, sdk_error: "RateLimitError" }
+    });
+    expect(urls).toHaveLength(1); // le SDK aurait sinon refait 2 essais rapprochés
+    expect(new URL(urls[0]!).searchParams.get("limit")).toBe("500");
   });
 });

@@ -3,11 +3,11 @@ import type { Logger } from "../observability/logger.js";
 import type { Db } from "../persistence/db.js";
 import { lockKey, withTransaction } from "../persistence/db.js";
 import type { MarketDataPort, TradingPort } from "../polymarket/port.js";
-import { isTransientUpstream } from "../polymarket/port.js";
-import type { PositionListing, UpstreamOrder, UpstreamTrade } from "../polymarket/types.js";
+import type { UpstreamOrder, UpstreamTrade } from "../polymarket/types.js";
 import { activeStateFor, getOrderRow, recomputeOrder, transition, upsertFill } from "../services/ledger.js";
 import type { OrderRow, OrderState } from "../services/ledger.js";
 import type { Notifier } from "../services/notifier.js";
+import { PositionsReader, READ_POLICIES } from "../services/positions-reader.js";
 import { ConditionLookupCache, enrichPositionMeta } from "../services/positions.js";
 import { setHealth } from "./health.js";
 
@@ -48,28 +48,14 @@ export class Reconciler {
       notifier: Notifier;
       logger: Logger;
       unknownAlertAfterSeconds: number;
-      /** Délais entre essais de lecture des positions pour un échec passager (défaut 5 s puis 15 s). */
-      positionsRetryDelaysMs?: number[];
+      /** Lecteur de positions coordonné (partagé avec l'API et Telegram du même processus). */
+      positions?: PositionsReader;
     }
-  ) {}
-
-  /**
-   * Lecture des positions pour l'instantané : réessais ESPACÉS et bornés, uniquement pour un échec amont passager
-   * (limite de débit, délai, transport, HTTP 429/5xx). Chaque échec est journalisé avec sa cause classée ; si tous
-   * les essais échouent, l'erreur remonte (santé « error », alerte). Aucune donnée n'est inventée entre-temps.
-   */
-  private async readPositionsWithRetry(wallet: string): Promise<PositionListing> {
-    const delays = this.deps.positionsRetryDelaysMs ?? [5_000, 15_000];
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await this.deps.market.getPositions(wallet);
-      } catch (err) {
-        if (attempt >= delays.length || !isTransientUpstream(err)) throw err;
-        this.deps.logger.warn({ err, attempt: attempt + 1, retry_in_ms: delays[attempt] }, "instantané : lecture des positions en échec passager, nouvel essai");
-        await new Promise((r) => setTimeout(r, delays[attempt]));
-      }
-    }
+  ) {
+    this.positions = deps.positions ?? new PositionsReader({ db: deps.db, market: deps.market, logger: deps.logger });
   }
+
+  private readonly positions: PositionsReader;
 
   private get accountId() {
     return `live:${this.deps.trading.walletAddress.toLowerCase()}`;
@@ -275,8 +261,14 @@ export class Reconciler {
       bal.balanceBase,
       JSON.stringify(bal.allowances)
     ]);
-    const listing = await this.readPositionsWithRetry(trading.walletAddress);
+    // Lecture coordonnée : réutilise une lecture partagée de moins de 30 s, attend une pause de backoff courte, au plus
+    // 2 requêtes ; JAMAIS de donnée périmée (en échec : erreur classée, santé en erreur, aucun instantané inventé).
+    const read = await this.positions.read(trading.walletAddress, READ_POLICIES.snapshot);
+    const listing = read.listing;
     const positions = listing.positions;
+    // L'instantané est daté de la LECTURE des positions (pas de son écriture) : la règle de fraîcheur (15 min) du
+    // moteur de risque porte ainsi sur l'âge réel des données.
+    const asOf = read.fetched_at;
     // Identifiants manquants (market_id) complétés depuis Gamma pour attribuer l'exposition par marché ; échec toléré.
     await enrichPositionMeta(db, market, positions, this.conditionCache);
     let value = new D(0);
@@ -286,16 +278,20 @@ export class Reconciler {
       await c.query("DELETE FROM position_snapshots WHERE account_id = $1", [this.accountId]);
       for (const p of positions) {
         if (!/^-?\d+(\.\d+)?$/.test(p.size)) continue;
-        await c.query(`INSERT INTO position_snapshots (account_id, asset_id, condition_id, size, payload, as_of) VALUES ($1,$2,$3,$4,$5, now())`, [
-          this.accountId, p.asset_id, p.condition_id, p.size, JSON.stringify(p)
+        await c.query(`INSERT INTO position_snapshots (account_id, asset_id, condition_id, size, payload, as_of) VALUES ($1,$2,$3,$4,$5,$6)`, [
+          this.accountId, p.asset_id, p.condition_id, p.size, JSON.stringify(p), asOf
         ]);
         if (p.current_value && /^-?\d+(\.\d+)?$/.test(p.current_value)) value = value.plus(p.current_value);
         else complete = false;
       }
       const cash = new D(bal.balanceBase).div(1_000_000);
       await c.query(
-        `INSERT INTO portfolio_snapshots (account_id, as_of, cash, positions_value, equity, complete, details) VALUES ($1, now(), $2, $3, $4, $5, $6)`,
-        [this.accountId, cash.toFixed(), value.toFixed(), cash.plus(value).toFixed(), complete, JSON.stringify({ source: "clob+data_api", positions: positions.length, listing_complete: listing.complete })]
+        `INSERT INTO portfolio_snapshots (account_id, as_of, cash, positions_value, equity, complete, details) VALUES ($1, $7, $2, $3, $4, $5, $6)`,
+        [
+          this.accountId, cash.toFixed(), value.toFixed(), cash.plus(value).toFixed(), complete,
+          JSON.stringify({ source: "clob+data_api", positions: positions.length, listing_complete: listing.complete, positions_read: { origin: read.origin, fetched_at: read.fetched_at, age_seconds: read.age_seconds }, written_at: new Date().toISOString() }),
+          asOf
+        ]
       );
     });
   }

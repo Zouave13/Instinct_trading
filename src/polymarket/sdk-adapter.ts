@@ -249,8 +249,11 @@ export function normalizeTrade(raw: unknown): UpstreamTrade {
 export class SdkMarketData implements MarketDataPort {
   private readonly client: LooseClient;
 
-  constructor(private readonly logger: Logger) {
-    this.client = createPublicClient({ fetch: timeoutFetch(READ_TIMEOUT_MS) }) as unknown as LooseClient;
+  constructor(
+    private readonly logger: Logger,
+    opts: { fetchImpl?: typeof fetch } = {}
+  ) {
+    this.client = createPublicClient({ fetch: opts.fetchImpl ?? timeoutFetch(READ_TIMEOUT_MS) }) as unknown as LooseClient;
   }
 
   async searchMarkets(query: string, opts: { limit: number; includeClosed: boolean }): Promise<NormalizedMarket[]> {
@@ -371,11 +374,16 @@ export class SdkMarketData implements MarketDataPort {
    * Listing par défaut du Data API v2 (statut de requête OPEN) : toutes les positions DÉTENUES, ouvertes ou résolues
    * non réclamées (gagnantes comme perdues ; constaté sur l'API réelle le 2026-12-04). Aucun filtre de prix.
    * Pages de 500 (max 1000 côté API), au plus 20 pages : au-delà, complete = false (jamais une liste partielle silencieuse).
+   * Taille de page : 500 n'est pas nécessaire pour un wallet de 23 positions (toute taille >= 23 tient en une requête),
+   * mais elle limite le NOMBRE de requêtes quand le wallet grandit (positions résolues accumulées) ; rien ne relie la
+   * taille de page aux 429 observés (même URL en échec puis en succès 20 s plus tard) : inchangée.
+   * Aucun réessai du SDK (retries: 0) : les réessais sont coordonnés par PositionsReader (backoff partagé API/worker),
+   * jamais multipliés par ceux du SDK.
    */
   async getPositions(wallet: string): Promise<PositionListing> {
     try {
       const positions: UpstreamPosition[] = [];
-      const pag = this.client.listPositions!({ user: wallet, pageSize: POSITIONS_PAGE_SIZE }) as AsyncIterable<{ items: unknown[]; hasMore?: boolean; limitReached?: boolean }>;
+      const pag = this.client.listPositions!({ user: wallet, pageSize: POSITIONS_PAGE_SIZE }, { retries: 0 }) as AsyncIterable<{ items: unknown[]; hasMore?: boolean; limitReached?: boolean }>;
       let pages = 0;
       let complete = true;
       for await (const page of pag) {

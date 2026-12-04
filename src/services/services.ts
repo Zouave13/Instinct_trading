@@ -10,6 +10,7 @@ import { LiveGateService } from "./live-gate.js";
 import { MarketService } from "./market-service.js";
 import { Notifier } from "./notifier.js";
 import { OrderService } from "./order-service.js";
+import { PositionsReader } from "./positions-reader.js";
 
 export const SERVICE_VERSION = "0.1.0";
 
@@ -23,6 +24,8 @@ export type Services = {
   liveGate: LiveGateService;
   markets: MarketService;
   accounts: AccountService;
+  /** Lecteur de positions partagé par l'API, Telegram et l'instantané du worker du même processus. */
+  positionsReader: PositionsReader;
   orders: OrderService;
   admin: AdminService;
   marketData: MarketDataPort;
@@ -36,12 +39,14 @@ export function buildServices(deps: { db: Db; config: AppConfig; logger: Logger;
   const liveGate = new LiveGateService(config, marketData, trading);
   const timezone = config.REPORT_TIMEZONE ?? "UTC";
   const orders = new OrderService({ db, logger, market: marketData, trading, notifier, liveGate, timezone });
+  const positionsReader = new PositionsReader({ db, market: marketData, logger });
   return {
     config,
     notifier,
     liveGate,
     markets: new MarketService(db, marketData, config.DISCOVERY_TTL_SECONDS),
-    accounts: new AccountService(db, marketData, trading, config.POLYMARKET_WALLET_ADDRESS ?? null),
+    accounts: new AccountService(db, marketData, trading, config.POLYMARKET_WALLET_ADDRESS ?? null, positionsReader),
+    positionsReader,
     orders,
     admin: new AdminService({ db, notifier, liveGate, trading }),
     marketData,

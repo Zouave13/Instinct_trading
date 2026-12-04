@@ -7,7 +7,7 @@ import { Reconciler } from "../../src/workers/reconciler.js";
 import { fixtureMarket } from "../helpers/fake-polymarket.js";
 import type { Harness } from "../helpers/harness.js";
 import { makeHarness, makePrincipal } from "../helpers/harness.js";
-import { auth, discover, orderBody, paperSetup, permissiveConfig } from "../helpers/scenario.js";
+import { auth, discover, expirePositionsReads, orderBody, paperSetup, permissiveConfig } from "../helpers/scenario.js";
 
 const WALLET = "0x5325bfa20b2faa4907093090b65d340c6ef11aa9";
 const cond = (n: number) => "0x" + n.toString(16).padStart(64, "0");
@@ -165,6 +165,7 @@ describe("positions live (lecture publique du wallet, faux Data API)", () => {
     expect(await ask("/positions a_reclamer")).toContain("résolue, gagnante : à réclamer");
     expect(await ask("/positions n'importe")).toMatch(/^Usage : \/positions/);
     h.market.positionsComplete = false;
+    await expirePositionsReads(h); // sinon : lecture partagée de moins de 15 s réutilisée (cache court)
     expect(await ask("/positions")).toMatch(/ATTENTION : liste incomplète/);
   });
 });

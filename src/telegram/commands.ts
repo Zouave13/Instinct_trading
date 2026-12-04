@@ -43,7 +43,24 @@ type PositionLine = {
 type PositionsReply = {
   simulated: boolean; status?: string; reason?: string; total_in_view?: number; held_total?: number; counts?: Record<string, number>;
   complete?: boolean; incomplete_reason?: string | null; missing_market_id?: number; next_cursor?: string | null; positions: PositionLine[];
+  read?: {
+    origin: "live" | "cache"; fetched_at: string; age_seconds: number; stale: boolean; backoff_until: string | null;
+    last_error: { kind?: string; http_status?: number | null } | null;
+  };
 };
+
+/** Fraîcheur de la lecture Polymarket des positions : âge toujours affiché, lecture périmée signalée en tête. */
+function readFreshness(read: PositionsReply["read"]): string | null {
+  if (!read) return null;
+  const age = read.age_seconds < 120 ? `${read.age_seconds} s` : `${Math.round(read.age_seconds / 60)} min`;
+  if (read.stale) {
+    const e = read.last_error;
+    const cause = e?.kind ? ` [cause : ${e.kind}${e.http_status ? ` HTTP ${e.http_status}` : ""}]` : "";
+    const retry = read.backoff_until ? ` ; nouvel essai après ${read.backoff_until.slice(11, 19)} UTC` : "";
+    return `PÉRIMÉ : lecture Polymarket impossible maintenant${cause} ; dernière lecture il y a ${age} (${read.fetched_at})${retry}. Ne pas décider sur ces chiffres.`;
+  }
+  return `Lecture Polymarket il y a ${age}${read.origin === "cache" ? " (cache partagé)" : ""}.`;
+}
 
 export type IncomingMessage = { updateId: number; chatId: string; userId: string; text: string; chatType?: string };
 
@@ -400,6 +417,8 @@ export class TelegramCommands {
       `[COMPTE RÉEL] Positions ${VIEW_TITLES[view]} : ${r.total_in_view ?? 0} - page ${page}/${pages}`,
       `Détenues : ${r.held_total ?? 0} (${c.ouverte ?? 0} ouverte(s), ${resolved} résolue(s) dont ${c.resolue_a_reclamer ?? 0} à réclamer, ${c.statut_inconnu ?? 0} au statut inconnu)`
     ];
+    const freshness = readFreshness(r.read);
+    if (freshness) head.push(freshness);
     if (r.complete === false) head.push(`ATTENTION : liste incomplète (${r.incomplete_reason ?? "pagination interrompue"}) ; compteurs partiels.`);
     if (r.positions.length === 0) {
       head.push(page === 1 ? "Aucune position dans cette vue." : "Aucune position sur cette page.");

@@ -14,6 +14,7 @@ import type { MarketDataPort } from "../src/polymarket/port.js";
 import { normalizePosition, SdkMarketData } from "../src/polymarket/sdk-adapter.js";
 import type { UpstreamPosition } from "../src/polymarket/types.js";
 import { AccountService } from "../src/services/account-service.js";
+import { PositionsReader } from "../src/services/positions-reader.js";
 import { POSITION_VIEWS } from "../src/services/positions.js";
 
 const wallet = process.argv[2];
@@ -32,7 +33,7 @@ if (fi > 0) {
   const listing = { positions, complete: raw.pagination?.has_more === false && positions.length === raw.data.length, pages: 1 };
   port = new Proxy(sdk, { get: (t, k) => (k === "getPositions" ? async () => listing : Reflect.get(t, k)) });
 }
-const accounts = new AccountService(db, port, null, wallet);
+const accounts = new AccountService(db, port, null, wallet, new PositionsReader({ db, market: port, logger: createLogger("warn", "probe") }));
 const out: Record<string, unknown> = {};
 for (const view of POSITION_VIEWS) {
   const r = (await accounts.positions("live", { view, limit: 100 })) as Record<string, unknown> & { positions: Record<string, unknown>[] };

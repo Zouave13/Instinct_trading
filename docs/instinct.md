@@ -108,6 +108,11 @@ Politique de l'utilisateur (2026-12-04) : « Tous marchés éligibles ; stratég
   - les frais ;
   - le **net calculé** frais compris, quand il est calculable ;
   - la **provenance** : `hors_dtrader`, `dtrader` ou `mixte`, avec les stratégies concernées. Une position ouverte avant DTrader est gérable, mais non attribuée.
+- Fraîcheur des positions (compte réel). DTrader lit les positions Polymarket une seule fois à la fois, partage le résultat entre l'API et le worker, et ne relance aucune lecture pendant une pause après une limitation de débit. Chaque réponse porte :
+  - `as_of` : heure de la **lecture Polymarket**, jamais l'heure de la réponse ;
+  - `read.origin` (`live` ou `cache`) et `read.age_seconds` : une lecture de moins de 15 s peut être réutilisée ;
+  - `stale: true` (et `read.stale`) : Polymarket est indisponible ; la dernière lecture, de moins de 15 min, est servie avec sa cause (`read.last_error`) et l'heure de la prochaine lecture permise (`read.backoff_until`). **Ne pas décider sur une réponse `stale: true`** ;
+  - au-delà de 15 min sans lecture réussie : `502 upstream_indisponible`, avec `details.upstream.retry_after_seconds` = délai restant de la pause.
 - `GET /v1/strategies` donne, par `strategy_id` :
   - les ordres par état : actifs, exécutés, partiels, rejetés, non exécutés, incertains ;
   - les flux : achats, ventes, frais, cash réservé ;

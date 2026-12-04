@@ -6,12 +6,13 @@ import { createPrincipal, findPrincipalByName } from "../security/principals.js"
 import type { Principal } from "../security/principals.js";
 import type { Actor } from "../services/order-service.js";
 import type { PositionView } from "../services/positions.js";
+import { readStateSummary } from "../services/positions-reader.js";
 import { POSITION_VIEWS } from "../services/positions.js";
 
 /**
  * Administration locale par SSH (aucun token admin à créer, stocker ou coller) : mêmes services et mêmes
  * contrôles que l'API /v1/admin, avec un principal interne « cli-admin » sans token HTTP.
- *   status | live-gate | diag | positions [vue] | policy [show | autonome --confirm APPLIQUER-POLITIQUE-AUTONOME]
+ *   status | live-gate | diag | lectures | positions [vue] | policy [show | autonome --confirm APPLIQUER-POLITIQUE-AUTONOME]
  *   risk-get | risk-set [commentaire] (JSON v2 sur l'entrée standard)
  *   mode <read_only|paper|live> [--confirm ACTIVER-LIVE] | pause [raison] | resume | resolve-unknown <order_uuid>
  * Exemple : dtr docker compose exec -T api node dist/cli/admin.js risk-set "limites initiales" < risk.json
@@ -20,6 +21,12 @@ async function cliPrincipal(db: Parameters<typeof findPrincipalByName>[0]): Prom
   const existing = await findPrincipalByName(db, "cli-admin");
   if (existing) return existing;
   return (await createPrincipal(db, { name: "cli-admin", kind: "operator", scopes: ["read", "cancel", "admin"], withToken: false })).principal;
+}
+
+/** État partagé des lectures de positions, sans l'adresse complète du wallet ni la liste des positions. */
+function compactReadState(r: Record<string, unknown>) {
+  const { wallet, ...rest } = r;
+  return { wallet: typeof wallet === "string" ? `${wallet.slice(0, 6)}…${wallet.slice(-4)}` : null, ...rest };
 }
 
 async function readStdin(): Promise<string> {
@@ -86,7 +93,29 @@ try {
             (SELECT COUNT(*) FROM orders WHERE state = 'unknown')::int AS incertains,
             (SELECT to_char(MIN(unknown_since), 'YYYY-MM-DD"T"HH24:MI:SS"Z"') FROM orders WHERE state = 'unknown') AS plus_ancien_incertain,
             (SELECT COUNT(*) FROM orders WHERE reconcile_state = 'divergent')::int AS divergents`))[0],
-        database: (await q(`SELECT pg_size_pretty(pg_database_size(current_database())) AS taille`))[0]
+        database: (await q(`SELECT pg_size_pretty(pg_database_size(current_database())) AS taille`))[0],
+        positions_reads: (await readStateSummary(rt.db)).map(compactReadState)
+      };
+      break;
+    }
+    case "lectures": {
+      // Observation PASSIVE des lectures de positions (aucune requête Polymarket) : état partagé API/worker,
+      // santé des composants concernés et derniers instantanés (datés de la lecture des positions).
+      out = {
+        maintenant: new Date().toISOString(),
+        etat_partage: (await readStateSummary(rt.db)).map(compactReadState),
+        sante: (
+          await rt.db.query(
+            `SELECT component, status, status_since, updated_at, details FROM component_health
+              WHERE component IN ('live_snapshot', 'polymarket_positions') ORDER BY component`
+          )
+        ).rows,
+        instantanes: (
+          await rt.db.query(
+            `SELECT as_of, details->>'written_at' AS ecrit_a, complete, details->'positions_read' AS lecture, (details->>'positions')::int AS positions
+               FROM portfolio_snapshots WHERE account_id LIKE 'live:%' ORDER BY id DESC LIMIT 6`
+          )
+        ).rows
       };
       break;
     }

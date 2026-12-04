@@ -341,10 +341,25 @@ paths:
                   simulated: { type: boolean }
                   source: { type: [string, "null"] }
                   marks_source: { type: [string, "null"] }
-                  as_of: { $ref: "#/components/schemas/NullableTimestamp" }
-                  stale: { type: boolean }
+                  as_of: { $ref: "#/components/schemas/NullableTimestamp", description: "Live : heure de la LECTURE Polymarket (jamais l'heure de la réponse)" }
+                  stale: { type: boolean, description: "Live : true si la lecture est plus ancienne que le cache court et servie parce que Polymarket est indisponible (ne pas décider sur ces chiffres)" }
                   status: { type: string }
                   reason: { type: string }
+                  read:
+                    type: object
+                    description: >-
+                      Live : lecture coordonnée entre l'API et le worker (une seule lecture à la fois par wallet, cache court
+                      partagé, pause de backoff commune après un échec passager). Absent en paper.
+                    required: [origin, fetched_at, age_seconds, stale, complete, cache_max_age_seconds, last_error, backoff_until]
+                    properties:
+                      origin: { type: string, enum: [live, cache], description: "live : lue pour cette requête ; cache : lecture partagée antérieure" }
+                      fetched_at: { type: string, format: date-time }
+                      age_seconds: { type: integer, minimum: 0 }
+                      stale: { type: boolean }
+                      complete: { type: boolean }
+                      cache_max_age_seconds: { type: integer }
+                      last_error: { oneOf: [{ $ref: "#/components/schemas/UpstreamCause" }, { type: "null" }], description: "Cause de l'indisponibilité quand stale = true" }
+                      backoff_until: { type: [string, "null"], format: date-time, description: "Aucune lecture Polymarket avant cette heure (pause partagée)" }
                   view: { type: [string, "null"], enum: [ouvertes, resolues, a_reclamer, toutes, null] }
                   held_total: { type: integer, description: "Positions détenues (toutes vues), live" }
                   counts: { type: object, additionalProperties: { type: integer }, description: "Nombre de positions par catégorie" }
@@ -1132,6 +1147,17 @@ components:
             retryable: { type: boolean, description: "true seulement si réessayer à l'identique est sûr (lectures, limites de débit)." }
             request_id: { $ref: "#/components/schemas/RequestId" }
             details: { type: object, additionalProperties: true }
+    UpstreamCause:
+      type: object
+      description: >-
+        Cause classée d'un échec de lecture Polymarket (aussi dans error.details.upstream des 502). Pour une lecture de
+        positions en pause partagée, retry_after_seconds = délai restant avant la prochaine lecture permise.
+      required: [kind, http_status, retry_after_seconds, sdk_error]
+      properties:
+        kind: { type: string, enum: [rate_limited, http_error, timeout, transport, unexpected_response, aborted, unknown] }
+        http_status: { type: [integer, "null"] }
+        retry_after_seconds: { type: [number, "null"] }
+        sdk_error: { type: [string, "null"] }
     AssetIdentifiers:
       type: object
       required: [asset_id, asset_type, token_id, position_id]

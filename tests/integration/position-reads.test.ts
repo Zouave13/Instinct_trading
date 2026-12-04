@@ -3,7 +3,6 @@ import { UpstreamUnavailableError } from "../../src/polymarket/port.js";
 import { autonomousPolicy, getActiveRiskConfig, saveRiskConfig } from "../../src/risk/config.js";
 import { ensureTelegramPrincipal } from "../../src/security/principals.js";
 import { TelegramCommands } from "../../src/telegram/commands.js";
-import { Reconciler } from "../../src/workers/reconciler.js";
 import type { FakeTrading } from "../helpers/fake-polymarket.js";
 import type { Harness } from "../helpers/harness.js";
 import { makeHarness } from "../helpers/harness.js";
@@ -87,60 +86,5 @@ describe("lectures de positions indisponibles ou incomplètes : décisions dépe
     const tg = await cmd.handle({ updateId: 1, chatId: "1", userId: "1", text: "/positions live", chatType: "private" });
     expect(tg).toContain("[cause : rate_limited HTTP 429, reprise dans 12 s]");
     expect(tg).not.toMatch(/Erreur interne/);
-  });
-});
-
-describe("instantané live : lecture des positions réessayée seulement sur échec passager, chaque échec journalisé", () => {
-  let h: Harness;
-  afterEach(async () => h?.close());
-  const rateLimited = () =>
-    new UpstreamUnavailableError("Lecture Polymarket impossible (positions)", {
-      operation: "positions",
-      upstream: { kind: "rate_limited", http_status: 429, retry_after_seconds: null, sdk_error: "RateLimitError" }
-    });
-  async function reconcilerFailing(errors: Error[]) {
-    h = await makeHarness({ env: LIVE_ENV, withTrading: true });
-    await paperSetup(h, { mode: "live" });
-    let calls = 0;
-    const real = h.market.getPositions.bind(h.market);
-    h.market.getPositions = async () => {
-      calls++;
-      const e = errors.shift();
-      if (e) throw e;
-      return real();
-    };
-    const rec = new Reconciler({ db: h.db, trading: h.trading!, market: h.market, notifier: h.services.notifier, logger: h.logger, unknownAlertAfterSeconds: 60, positionsRetryDelaysMs: [0, 0] });
-    return { rec, calls: () => calls };
-  }
-  const warnings = () => h.logs.map((l) => JSON.parse(l)).filter((l) => l.msg?.startsWith("instantané : lecture des positions"));
-
-  it("429 puis succès : instantané enregistré, l'échec reste visible dans les journaux avec sa cause classée", async () => {
-    const { rec, calls } = await reconcilerFailing([rateLimited()]);
-    await rec.snapshot();
-    expect(calls()).toBe(2);
-    const snaps = await h.db.query("SELECT 1 FROM portfolio_snapshots");
-    expect(snaps.rowCount).toBe(1);
-    const w = warnings();
-    expect(w).toHaveLength(1);
-    expect(w[0]).toMatchObject({ level: 40, attempt: 1, err: { operation: "positions", upstream: { kind: "rate_limited", http_status: 429 } } });
-  });
-
-  it("échecs passagers répétés : 3 essais au plus, puis l'erreur classée remonte (santé en erreur), aucun instantané inventé", async () => {
-    const { rec, calls } = await reconcilerFailing([rateLimited(), rateLimited(), rateLimited(), rateLimited()]);
-    await expect(rec.snapshot()).rejects.toMatchObject({ upstream: { kind: "rate_limited" } });
-    expect(calls()).toBe(3);
-    expect(warnings()).toHaveLength(2);
-    expect((await h.db.query("SELECT 1 FROM portfolio_snapshots")).rowCount).toBe(0);
-  });
-
-  it("échec non passager (réponse inattendue) : aucun réessai", async () => {
-    const bad = new UpstreamUnavailableError("Lecture Polymarket impossible (positions)", {
-      operation: "positions",
-      upstream: { kind: "unexpected_response", http_status: null, retry_after_seconds: null, sdk_error: "UnexpectedResponseError" }
-    });
-    const { rec, calls } = await reconcilerFailing([bad]);
-    await expect(rec.snapshot()).rejects.toBe(bad);
-    expect(calls()).toBe(1);
-    expect(warnings()).toHaveLength(0);
   });
 });

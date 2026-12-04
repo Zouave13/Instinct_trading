@@ -7,6 +7,8 @@ import { UpstreamUnavailableError } from "../polymarket/port.js";
 import type { OpenOrdersView } from "../polymarket/port.js";
 import { externalBuyCommitment, externalOpenOrders, ledgerPositions, paperCash, presentOrder } from "./ledger.js";
 import type { OrderRow } from "./ledger.js";
+import type { PositionsRead, PositionsReader } from "./positions-reader.js";
+import { READ_POLICIES } from "./positions-reader.js";
 import type { PositionView } from "./positions.js";
 import {
   ConditionLookupCache,
@@ -43,7 +45,9 @@ export class AccountService {
     private readonly market: MarketDataPort,
     private readonly trading: TradingPort | null,
     /** Adresse du wallet configurée (lecture publique des positions possible même sans signer). */
-    private readonly configuredWallet: string | null = null
+    private readonly configuredWallet: string | null,
+    /** Lectures de positions coordonnées avec le worker (cache court partagé, backoff commun). */
+    private readonly positionsReader: PositionsReader
   ) {}
 
   /** Cache négatif borné des condition_id introuvables (le cache positif est asset_meta). */
@@ -250,15 +254,18 @@ export class AccountService {
       return { account_id: null, account_kind: "live", simulated: false, source: null, as_of: null, stale: true, status: "unavailable", reason: "wallet_non_configure", view, positions: [] };
     }
     const offset = opts.offset ?? decodePositionsCursor(opts.cursor, view);
-    let listing;
+    let read: PositionsRead;
     try {
-      // Lecture publique (Data API v2) du wallet configuré : possible avec ou sans signer.
-      listing = await this.market.getPositions(wallet);
+      // Lecture publique (Data API v2) du wallet configuré, coordonnée avec le worker : cache court partagé (15 s),
+      // aucune requête pendant une pause de backoff ; en échec, dernière lecture servie PÉRIMÉE (explicite) si elle
+      // a moins de 15 min, sinon erreur classée avec le délai de reprise.
+      read = await this.positionsReader.read(wallet, READ_POLICIES.display);
     } catch (err) {
       // Cause conservée (journal, sans secret) et classée dans la réponse : jamais un « 502 » sans explication.
       if (err instanceof UpstreamUnavailableError) throw new DTraderError("upstream_indisponible", "Positions Polymarket indisponibles", { cause: err, details: { upstream: err.upstream } });
       throw err;
     }
+    const listing = read.listing;
     // Enrichissement borné des identifiants manquants (market_id) depuis Gamma ; un échec n'empêche pas la lecture.
     const enrichment = await enrichPositionMeta(this.db, this.market, listing.positions, this.conditionCache);
     const meta = await loadAssetMeta(this.db, listing.positions.map((p) => p.asset_id), listing.positions.flatMap((p) => (p.condition_id ? [p.condition_id] : [])));
@@ -293,9 +300,20 @@ export class AccountService {
       account_kind: "live",
       simulated: false,
       source: "polymarket_data_api",
-      as_of: now,
-      stale: false,
-      status: listing.complete ? "ok" : "degraded",
+      // Horodatage de la LECTURE Polymarket (jamais l'heure de la réponse) ; stale = lecture périmée servie en repli.
+      as_of: read.fetched_at,
+      stale: read.stale,
+      status: listing.complete && !read.stale ? "ok" : "degraded",
+      read: {
+        origin: read.origin,
+        fetched_at: read.fetched_at,
+        age_seconds: read.age_seconds,
+        stale: read.stale,
+        complete: read.complete,
+        cache_max_age_seconds: READ_POLICIES.display.maxAgeMs / 1000,
+        last_error: read.last_error,
+        backoff_until: read.backoff_until
+      },
       note: "Le Data API peut avoir quelques secondes de retard sur le CLOB. size/shares = parts détenues ; invested_usd = dollars investis (frais compris).",
       view,
       held_total: all.length,
