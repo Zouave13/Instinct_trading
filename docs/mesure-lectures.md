@@ -55,16 +55,55 @@ Ce qui reste externe :
 ## 4. Mesure en lecture seule (serveur, aucune requête Polymarket)
 
 Fenêtres, définies par le comportement réellement observé (UTC ; Paris = UTC+1) :
-- **A** : du début de la fenêtre de référence jusqu'au début réel de la réduction, **13:50:56 UTC** (14:50:56 Paris). Instinct avait alors une tâche de suivi en double et `/positions` dans son polling. Le début de A est à choisir : le plus tardif entre le déploiement de c8ea8a2 et le début du polling d'Instinct (valeur `a` ci-dessous).
-- **B** : de 13:50:56 UTC jusqu'à maintenant. Plus de doublon, et `/positions` réservé aux décisions, aux exécutions et aux consultations réelles. Le polling de `/positions` n'a pas repris : il n'y a donc pas de troisième fenêtre.
+- **A** : du passage effectif à c8ea8a2 (ou du début du polling d'Instinct, s'il est plus tardif) jusqu'à
+  **13:50:56 UTC**. Une seule version, une tâche de suivi en double, `/positions` dans le polling.
+- **B** : de 13:50:56 UTC jusqu'à maintenant. Plus de doublon, `/positions` réservé aux décisions, aux exécutions et
+  aux consultations réelles. Adoption durable confirmée par Instinct à 14:06 UTC, sans retour au polling entre les
+  deux : un seul régime, pas de troisième fenêtre.
+
+Repères à relever d'abord (lecture seule ; aucune valeur par défaut qui mélangerait des versions) :
+
+```bash
+sudo tail -n 5 /opt/dtrader/Instinct_trading/deploy/.deploy-history
+```
+
+```bash
+sudo docker inspect -f '{{.Name}} {{.Config.Image}} démarré {{.State.StartedAt}}' dtrader-api-1 dtrader-worker-1
+```
+
+```bash
+cd /opt/dtrader/Instinct_trading/deploy && sudo docker compose exec -T postgres psql -U dtrader -d dtrader -v ON_ERROR_STOP=1 -f - <<'SQL'
+SET default_transaction_read_only = on;
+\echo 'Migrations récentes (0007 = déploiement de c8ea8a2)'
+SELECT version, applied_at FROM schema_migrations WHERE version >= '0005' ORDER BY version;
+\echo 'Premières requêtes Data API après le déploiement de c8ea8a2 (par processus)'
+SELECT component, MIN(at) AS premiere, COUNT(*) AS n
+  FROM positions_read_attempts
+ WHERE at >= (SELECT applied_at FROM schema_migrations WHERE version = '0007_positions_read_reference')
+ GROUP BY component ORDER BY component;
+SQL
+```
+
+Lecture des repères :
+- `.deploy-history` donne l'heure de fin du déploiement de c8ea8a2 ; `applied_at` de la migration 0007 la précède
+  de quelques secondes à une minute (les conteneurs redémarrent juste après la migration) ;
+- l'heure `StartedAt` des conteneurs doit être celle de ce déploiement ; une heure plus tardive signale un
+  redémarrage, à noter, sans changement de version ;
+- le début du polling d'Instinct se lit dans son propre journal (création de l'exécuteur), confirmé par la première
+  lecture `api` ci-dessus et par les premières requêtes du journal de l'API (section suivante) ;
+- **début de A = le plus tardif** entre le passage à c8ea8a2 et le début du polling. La requête ci-dessous prend
+  par défaut `applied_at` de la migration 0007 + 2 min (après le redémarrage) ; si le polling a commencé plus tard,
+  décommenter et renseigner la ligne `\set a`.
 
 Requêtes Data API, instantanés, 429 et série horaire :
 
 ```bash
 cd /opt/dtrader/Instinct_trading/deploy && sudo docker compose exec -T postgres psql -U dtrader -d dtrader -v ON_ERROR_STOP=1 -f - <<'SQL'
 SET default_transaction_read_only = on;
-\set a '2026-12-05 08:00:00+00'
+SELECT applied_at + interval '2 minutes' AS a FROM schema_migrations WHERE version = '0007_positions_read_reference' \gset
+-- \set a '2026-12-05 HH:MM:SS+00'
 \set b '2026-12-05 13:50:56+00'
+\echo 'Fenêtre A depuis' :'a' 'jusqu à' :'b' '; fenêtre B depuis' :'b' 'jusqu à maintenant'
 \echo '1. Requêtes Data API par fenêtre (A avant la réduction, B depuis la réduction jusqu à maintenant), taux horaires'
 SELECT w.fen, w.debut, w.fin, ROUND(EXTRACT(EPOCH FROM w.fin - w.debut) / 3600, 2) AS heures, c.requetes, c.api, c.worker, c.ok, c.r429, c.autres_echecs,
        ROUND(c.requetes / (EXTRACT(EPOCH FROM w.fin - w.debut) / 3600), 1) AS requetes_par_h,
@@ -102,7 +141,7 @@ démarrage du conteneur ; la première ligne affichée indique depuis quand :
 ```bash
 cd /opt/dtrader/Instinct_trading/deploy && sudo docker compose logs --no-log-prefix api 2>/dev/null | python3 -c '
 import sys, json, collections
-A, B = "2026-12-05T08:00", "2026-12-05T13:50:56"
+A, B = "2026-12-05T00:00", "2026-12-05T13:50:56"  # le journal de l API commence de toute façon au démarrage du conteneur
 c = collections.Counter(); first = None
 for l in sys.stdin:
     try:
