@@ -231,6 +231,14 @@ Correctif (migration 0007) :
 
 Aucune valeur forcée à true, aucune erreur masquée. Tests de concurrence : `tests/integration/positions-consistency.test.ts`.
 
+## Charge réelle des lectures et coordination (2026-12-05)
+
+Contexte : Instinct trade désormais en autonomie. Un doublon de sa tâche de suivi (environ 144 GET/h avant 13:50 UTC) a été supprimé en même temps que `/positions` était retiré du polling (13:50–14:50 UTC). Les deux effets ne sont pas séparables.
+
+- Audit des appels indirects, cycle de suivi simulé, verrou, crash, exécutions et données incomplètes : vérifiés sur le code de c8ea8a2 par `tests/integration/positions-coordination.test.ts`. **Aucun défaut de coordination.**
+- La charge Data API se mesure déjà avec le journal `positions_read_attempts` (processus, usage, résultat) ; les appels HTTP à DTrader avec les journaux de l'API. Procédure en lecture seule et limites statistiques : `docs/mesure-lectures.md`.
+- **Aucun correctif serveur** : la réduction s'obtient côté Instinct (suivi par `/v1/status`, `/v1/positions` seulement avant une décision ou après une exécution). L'instrumentation supplémentaire envisagée (journal de toutes les requêtes amont et des requêtes API) a été abandonnée : non nécessaire pour répondre.
+
 ## Mise à jour au réveil (NON exécutée en production)
 
 Le `deploy.sh` en production (cfbb359) est l'ancienne version : on récupère d'abord le commit, pour que la **nouvelle** version du script s'exécute dès le départ. La sauvegarde est configurée avant la migration 0003 (ajout d'une colonne avec valeur par défaut, compatible avec l'ancien code en cas de retour arrière).
