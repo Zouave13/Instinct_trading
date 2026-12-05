@@ -80,7 +80,9 @@ describe("fraîcheur utilisable par opération (/v1/status, /v1/positions)", () 
     const status = async () => (await h.app.inject({ method: "GET", url: "/v1/status", headers: auth(token) })).json().positions_data;
     expect((await status()).state).toBe("indisponible");
     const pos = (await h.app.inject({ method: "GET", url: "/v1/positions?account=live", headers: auth(token) })).json();
-    expect(pos.decision).toEqual({ usable: true, max_age_seconds: DECISION_MAX_AGE_SECONDS, reasons: [] });
+    expect(pos.decision).toMatchObject({ usable: true, max_age_seconds: DECISION_MAX_AGE_SECONDS, reasons: [], reason_codes: [] });
+    expect(pos.decision.inputs.state_version).toBe(1);
+    expect((await status()).decision).toMatchObject({ usable: true, inputs: { state_version: 1, read_attempt_id: pos.decision.inputs.read_attempt_id } });
     let p = await status();
     expect(p).toMatchObject({ state: "fraiche", consecutive_failures: 0, incident: null });
     expect(p.usage.decision_portefeuille).toMatchObject({ autorisee: true, raisons: [] });
@@ -95,7 +97,7 @@ describe("fraîcheur utilisable par opération (/v1/status, /v1/positions)", () 
     const stale = (await h.app.inject({ method: "GET", url: "/v1/positions?account=live", headers: auth(token) })).json();
     expect(stale.stale).toBe(true);
     expect(stale.decision.usable).toBe(false);
-    expect(stale.decision.reasons).toContain("lecture périmée servie pendant une indisponibilité de Polymarket");
+    expect(stale.decision.reason_codes).toEqual(["echec_en_cours"]);
     p = await status();
     expect(p).toMatchObject({ state: "perimee", consecutive_failures: 1, last_error: { kind: "rate_limited", http_status: 429 } });
     expect(p.usage.decision_portefeuille.autorisee).toBe(false);

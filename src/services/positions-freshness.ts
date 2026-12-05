@@ -2,7 +2,8 @@ import type { Queryable } from "../persistence/db.js";
 import type { UpstreamErrorInfo } from "../polymarket/port.js";
 import { POSITIONS_SNAPSHOT_MAX_AGE_SECONDS } from "../risk/engine.js";
 import { openIncident } from "../workers/incidents.js";
-import { READ_POLICIES } from "./positions-reader.js";
+import type { ReadReference } from "./positions-reader.js";
+import { READ_POLICIES, referenceOf } from "./positions-reader.js";
 
 /**
  * Fraîcheur UTILISABLE des positions Polymarket, opération par opération. Une donnée ancienne n'est jamais présentée
@@ -27,8 +28,12 @@ export async function positionsDataStatus(q: Queryable, wallet: string | null, o
   }
   const key = wallet.toLowerCase();
   const st = (
-    await q.query<{ fetched_at: Date | null; complete: boolean | null; consecutive_failures: number; backoff_until: Date | null; last_error: UpstreamErrorInfo | null }>(
-      "SELECT fetched_at, complete, consecutive_failures, backoff_until, last_error FROM positions_read_state WHERE wallet = $1",
+    await q.query<{
+      fetched_at: Date | null; complete: boolean | null; consecutive_failures: number; backoff_until: Date | null; last_error: UpstreamErrorInfo | null;
+      last_error_at: Date | null; state_version: string; fetched_attempt_id: string | null;
+    }>(
+      `SELECT fetched_at, complete, consecutive_failures, backoff_until, last_error, last_error_at, state_version, fetched_attempt_id
+         FROM positions_read_state WHERE wallet = $1`,
       [key]
     )
   ).rows[0];
@@ -50,7 +55,8 @@ export async function positionsDataStatus(q: Queryable, wallet: string | null, o
       : ageSeconds <= DECISION_MAX_AGE_SECONDS && !failing && st?.complete === true
         ? "fraiche"
         : "perimee";
-  const decision = decisionUsability({ ageSeconds, complete: st?.complete ?? null, stale: state !== "fraiche" && failing, fillsSince });
+  // Même évaluation que GET /v1/positions, sur la même référence commune (version de l'état partagé).
+  const decision = evaluateDecision(referenceOf(st), fillsSince, nowMs);
   const snapAge = snap ? Math.max(0, Math.round((nowMs - snap.as_of.getTime()) / 1000)) : null;
   return {
     state,
@@ -65,22 +71,62 @@ export async function positionsDataStatus(q: Queryable, wallet: string | null, o
     snapshot_age_seconds: snapAge,
     snapshot_complete: snap ? snap.listing_complete === true : null,
     incident: await openIncident(q),
+    reference: decision.inputs,
+    decision,
     usage: usage(decision, opts.exposureLimitActive, snapAge, snap ? snap.listing_complete === true : null)
   };
 }
 
-/** Utilisabilité d'une lecture pour une DÉCISION de portefeuille (raisons explicites si non utilisable). */
-export function decisionUsability(r: { ageSeconds: number | null; complete: boolean | null; stale: boolean; fillsSince: number }) {
+export type ReasonCode = "aucune_lecture" | "lecture_trop_ancienne" | "echec_en_cours" | "liste_incomplete" | "executions_depuis_lecture";
+
+/**
+ * Évaluation UNIQUE de l'utilisabilité des positions pour une décision de portefeuille, utilisée à l'identique par
+ * /v1/status et /v1/positions. Mêmes entrées (référence commune + exécutions DTrader depuis la lecture) et même
+ * instant => même résultat. Le résultat dépend du temps (âge) : evaluated_at et valid_until le rendent explicite.
+ */
+export function evaluateDecision(ref: ReadReference, fillsSince: number, nowMs = Date.now()) {
+  const fetchedMs = ref.fetched_at ? Date.parse(ref.fetched_at) : null;
+  const ageSeconds = fetchedMs === null ? null : Math.max(0, Math.floor((nowMs - fetchedMs) / 1000));
+  const codes: ReasonCode[] = [];
   const reasons: string[] = [];
-  if (r.ageSeconds === null) reasons.push("aucune lecture des positions");
-  else if (r.ageSeconds > DECISION_MAX_AGE_SECONDS) reasons.push(`lecture âgée de ${r.ageSeconds} s (maximum ${DECISION_MAX_AGE_SECONDS} s)`);
-  if (r.stale) reasons.push("lecture périmée servie pendant une indisponibilité de Polymarket");
-  if (r.complete === false) reasons.push("liste des positions incomplète");
-  if (r.fillsSince > 0) reasons.push(`${r.fillsSince} exécution(s) DTrader depuis la lecture`);
-  return { usable: reasons.length === 0, max_age_seconds: DECISION_MAX_AGE_SECONDS, reasons };
+  if (ageSeconds === null) {
+    codes.push("aucune_lecture");
+    reasons.push("aucune lecture réussie des positions");
+  } else if (ageSeconds > DECISION_MAX_AGE_SECONDS) {
+    codes.push("lecture_trop_ancienne");
+    reasons.push(`lecture âgée de ${ageSeconds} s (maximum ${DECISION_MAX_AGE_SECONDS} s)`);
+  }
+  if (ref.consecutive_failures > 0) {
+    codes.push("echec_en_cours");
+    reasons.push(
+      `échec de lecture en cours : ${ref.consecutive_failures} échec(s) depuis la dernière lecture réussie` +
+        (ref.last_error_at ? ` (dernier à ${ref.last_error_at.slice(11, 19)} UTC)` : "")
+    );
+  }
+  if (ref.complete === false) {
+    codes.push("liste_incomplete");
+    reasons.push("liste des positions incomplète");
+  }
+  if (fillsSince > 0) {
+    codes.push("executions_depuis_lecture");
+    reasons.push(`${fillsSince} exécution(s) DTrader depuis la lecture`);
+  }
+  const usable = codes.length === 0;
+  return {
+    usable,
+    reason_codes: codes,
+    reasons,
+    max_age_seconds: DECISION_MAX_AGE_SECONDS,
+    evaluated_at: new Date(nowMs).toISOString(),
+    /** Évaluation positive valable au plus jusqu'à cette heure, et seulement tant qu'aucun état plus récent ne la contredit. */
+    valid_until: usable && fetchedMs !== null ? new Date(fetchedMs + DECISION_MAX_AGE_SECONDS * 1000).toISOString() : null,
+    inputs: { ...ref, age_seconds: ageSeconds, dtrader_fills_since_read: fillsSince }
+  };
 }
 
-function usage(decision: ReturnType<typeof decisionUsability> | null, exposureLimitActive: boolean, snapAge: number | null, snapComplete: boolean | null) {
+export type DecisionEvaluation = ReturnType<typeof evaluateDecision>;
+
+function usage(decision: DecisionEvaluation | null, exposureLimitActive: boolean, snapAge: number | null, snapComplete: boolean | null) {
   const buyOk = !exposureLimitActive || (snapAge !== null && snapAge <= POSITIONS_SNAPSHOT_MAX_AGE_SECONDS && snapComplete === true);
   return {
     lecture_informative: {
@@ -90,7 +136,8 @@ function usage(decision: ReturnType<typeof decisionUsability> | null, exposureLi
     decision_portefeuille: {
       regle: `lecture complète de moins de ${DECISION_MAX_AGE_SECONDS} s, sans échec en cours ni exécution DTrader depuis la lecture ; sinon SUSPENDRE`,
       autorisee: decision?.usable ?? false,
-      raisons: decision?.reasons ?? ["wallet non configuré"]
+      raisons: decision?.reasons ?? ["wallet non configuré"],
+      codes: decision?.reason_codes ?? []
     },
     achat: {
       depend_des_positions: exposureLimitActive,

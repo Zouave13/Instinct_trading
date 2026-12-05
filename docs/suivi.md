@@ -208,6 +208,29 @@ Correctif (reprise bornée et coordonnée, dans le même cycle) :
 - **Fraîcheur par opération** : `positions_data` dans `GET /v1/status` (état, âge, échec, incident, règle par opération), `decision` dans `GET /v1/positions`, ligne dédiée dans `/status` sur Telegram (voir `docs/instinct.md`).
 - **Mesure automatique** : rapport horaire calculé par le worker depuis la base (`observation_reports`), avec rattrapage des 24 h passées au démarrage. Commandes `admin.js rapports`, `bilan` et `dossier-support`, sur la base seule, sans requête Polymarket.
 
+## Divergence /v1/status et /v1/positions pendant un 429 (2026-12-05)
+
+Observation d'Instinct (6653f10) :
+1. `/v1/status` → décision autorisée ;
+2. `/v1/positions` → lecture périmée, `decision.usable=false` ;
+3. deux secondes plus tard, `/v1/status` → refusée et `/v1/positions` → données fraîches utilisables.
+
+Analyse :
+- **Transitions légitimes** : `/v1/status` observe l'état partagé sans jamais lire Polymarket, alors que `/v1/positions` lance une lecture dès que le cache de 15 s est dépassé, et fait donc changer l'état.
+  - Un `/v1/positions` refusé (429) fait passer le même état de « autorisé » à « échec en cours ».
+  - Une lecture de reprise réussie entre deux requêtes fait l'inverse.
+  - Sans référence commune, Instinct ne pouvait pas ordonner ces réponses.
+- **Incohérence de règle (défaut réel)** :
+  - `/v1/status` refusait dès qu'un échec était en cours ;
+  - `/v1/positions` ne refusait que lorsqu'il servait une lecture de repli, si bien qu'un cache frais (moins de 15 s) restait « utilisable » malgré un échec survenu après la lecture (diagnostic ou autre processus).
+
+Correctif (migration 0007) :
+- une **évaluation unique** (`evaluateDecision`) pour les deux routes, avec codes de motif stables, `evaluated_at` et `valid_until` ;
+- une **référence commune** : `state_version`, augmentée à chaque lecture réussie ou échec, et `read_attempt_id`, la requête du journal dont les données sont servies ;
+- la conduite à tenir entre deux états est documentée dans `docs/instinct.md`.
+
+Aucune valeur forcée à true, aucune erreur masquée. Tests de concurrence : `tests/integration/positions-consistency.test.ts`.
+
 ## Mise à jour au réveil (NON exécutée en production)
 
 Le `deploy.sh` en production (cfbb359) est l'ancienne version : on récupère d'abord le commit, pour que la **nouvelle** version du script s'exécute dès le départ. La sauvegarde est configurée avant la migration 0003 (ajout d'une colonne avec valeur par défaut, compatible avec l'ancien code en cas de retour arrière).

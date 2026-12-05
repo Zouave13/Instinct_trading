@@ -1508,6 +1508,8 @@ components:
         last_snapshot_at: { type: [string, "null"], format: date-time }
         snapshot_age_seconds: { type: [integer, "null"] }
         snapshot_complete: { type: [boolean, "null"] }
+        reference: { $ref: "#/components/schemas/ReadReference" }
+        decision: { $ref: "#/components/schemas/DecisionUsability" }
         incident:
           type: [object, "null"]
           properties:
@@ -1522,13 +1524,38 @@ components:
           type: object
           description: "Règle et autorisation par opération ; decision_portefeuille.autorisee = false => SUSPENDRE les décisions qui dépendent des positions."
           additionalProperties: true
+    ReadReference:
+      type: object
+      description: >-
+        Référence commune de lecture des positions. state_version augmente à chaque lecture réussie ou échec de
+        l'état partagé (API et worker). Deux réponses de même state_version et de même dtrader_fills_since_read,
+        évaluées avant valid_until, donnent la même décision. Deux requêtes HTTP ne sont jamais atomiques : la plus
+        haute state_version décrit l'état le plus récent.
+      required: [state_version, read_attempt_id, fetched_at, complete, consecutive_failures, last_error_at, backoff_until]
+      properties:
+        state_version: { type: integer }
+        read_attempt_id: { type: [integer, "null"], description: "Requête (journal) dont les données sont servies" }
+        fetched_at: { type: [string, "null"], format: date-time }
+        complete: { type: [boolean, "null"] }
+        consecutive_failures: { type: integer }
+        last_error_at: { type: [string, "null"], format: date-time }
+        backoff_until: { type: [string, "null"], format: date-time }
+        age_seconds: { type: [integer, "null"] }
+        dtrader_fills_since_read: { type: integer }
     DecisionUsability:
       type: object
-      required: [usable, max_age_seconds, reasons]
+      description: "Évaluation unique, identique dans GET /v1/status (positions_data.decision) et GET /v1/positions (decision)."
+      required: [usable, reason_codes, reasons, max_age_seconds, evaluated_at, valid_until, inputs]
       properties:
         usable: { type: boolean, description: "false => suspendre les décisions de portefeuille fondées sur ces positions" }
-        max_age_seconds: { type: integer }
+        reason_codes:
+          type: array
+          items: { type: string, enum: [aucune_lecture, lecture_trop_ancienne, echec_en_cours, liste_incomplete, executions_depuis_lecture] }
         reasons: { type: array, items: { type: string } }
+        max_age_seconds: { type: integer }
+        evaluated_at: { type: string, format: date-time }
+        valid_until: { type: [string, "null"], format: date-time, description: "Évaluation positive valable au plus jusqu'à cette heure, et seulement tant qu'aucun état plus récent ne la contredit" }
+        inputs: { $ref: "#/components/schemas/ReadReference" }
     LiveGate:
       type: object
       properties:

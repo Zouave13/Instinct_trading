@@ -124,6 +124,14 @@ Politique de l'utilisateur (2026-12-04) : « Tous marchés éligibles ; stratég
   | Suivi | instantanés datés de la lecture | les interruptions restent visibles |
 
   Une position manquante n'est jamais comptée pour zéro, et une réponse `stale: true` ne doit jamais fonder une décision.
+- Référence commune et conduite entre deux états. `GET /v1/status` (`positions_data.decision`) et `GET /v1/positions` (`decision`) utilisent la **même évaluation** (`usable`, `reason_codes`, `reasons`, `evaluated_at`, `valid_until`) sur une **référence commune** (`inputs.state_version`, `read_attempt_id`, `fetched_at`, `consecutive_failures`, `dtrader_fills_since_read`).
+  - `state_version` augmente à chaque lecture réussie ou échec de l'état partagé entre l'API et le worker. Même version, même nombre d'exécutions et évaluation avant `valid_until` : même résultat. Une divergence dans ce cas est un défaut, à signaler avec les deux `request_id`.
+  - Deux requêtes ne sont **jamais atomiques**. `/v1/status` observe l'état partagé sans lire Polymarket ; `/v1/positions` peut lancer une lecture et faire avancer la version. Deux réponses de versions différentes décrivent deux instants : la **plus haute version** décrit le plus récent.
+  - Conduite à tenir :
+    1. Retenir la réponse de plus haute `state_version`.
+    2. À version égale, les résultats sont identiques ; si ce n'est pas le cas, appliquer le plus strict.
+    3. Sans référence (version antérieure de DTrader), appliquer le plus strict des résultats.
+    4. Un `usable: true` ne vaut que jusqu'à `valid_until` et tant qu'aucune réponse de version plus haute ne le contredit. Avant une décision de portefeuille, relire `GET /v1/status`, qui ne déclenche aucune requête Polymarket.
 - `GET /v1/strategies` donne, par `strategy_id` :
   - les ordres par état : actifs, exécutés, partiels, rejetés, non exécutés, incertains ;
   - les flux : achats, ventes, frais, cash réservé ;

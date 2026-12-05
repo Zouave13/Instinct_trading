@@ -59,6 +59,22 @@ export type PositionsRead = {
   last_error: UpstreamErrorInfo | null;
   /** Fin de la pause partagée en cours (aucune requête avant). */
   backoff_until: string | null;
+  /** Référence commune (état partagé) dont cette réponse est issue : même référence => même évaluation. */
+  reference: ReadReference;
+};
+
+/**
+ * Référence commune de lecture : version de l'état partagé (incrémentée à chaque lecture réussie ou échec), requête
+ * dont les données sont servies, et échecs survenus depuis. /v1/status et /v1/positions l'exposent toutes deux.
+ */
+export type ReadReference = {
+  state_version: number;
+  read_attempt_id: number | null;
+  fetched_at: string | null;
+  complete: boolean | null;
+  consecutive_failures: number;
+  last_error_at: string | null;
+  backoff_until: string | null;
 };
 
 /** Base de 15 s (pause de 7,5 à 15 s au 1er échec) : sur le serveur, deux 429 à 3-5 s d'écart, puis un succès
@@ -88,7 +104,22 @@ type StateRow = {
   backoff_until: Date | null;
   last_error: UpstreamErrorInfo | null;
   last_error_at: Date | null;
+  state_version: string | number;
+  fetched_attempt_id: string | number | null;
 };
+
+/** Référence commune construite depuis une ligne d'état partagé. */
+export function referenceOf(st: Pick<StateRow, "fetched_at" | "complete" | "consecutive_failures" | "last_error_at" | "backoff_until" | "state_version" | "fetched_attempt_id"> | null | undefined): ReadReference {
+  return {
+    state_version: Number(st?.state_version ?? 0),
+    read_attempt_id: st?.fetched_attempt_id !== null && st?.fetched_attempt_id !== undefined ? Number(st.fetched_attempt_id) : null,
+    fetched_at: st?.fetched_at ? st.fetched_at.toISOString() : null,
+    complete: st?.complete ?? null,
+    consecutive_failures: st?.consecutive_failures ?? 0,
+    last_error_at: st?.last_error_at ? st.last_error_at.toISOString() : null,
+    backoff_until: st?.backoff_until ? st.backoff_until.toISOString() : null
+  };
+}
 
 type FetchOutcome =
   | { kind: "ok"; read: PositionsRead; recovered: number }
@@ -213,9 +244,9 @@ export class PositionsReader {
           [key, new Date(now)]
         );
         const journal = (row: { outcome: string; http_status: number | null; pages?: number; count?: number; complete?: boolean; diagnostic?: unknown }) =>
-          c.query(
+          c.query<{ id: string }>(
             `INSERT INTO positions_read_attempts (at, duration_ms, purpose, component, outcome, http_status, pages, positions_count, complete, diagnostic)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
             [
               new Date(now), Math.max(0, this.now() - now), purpose, this.deps.component ?? "inconnu", row.outcome, row.http_status,
               row.pages ?? null, row.count ?? null, row.complete ?? null, row.diagnostic ? JSON.stringify(row.diagnostic) : null
@@ -223,15 +254,18 @@ export class PositionsReader {
           );
         try {
           const listing = await market.getPositions(wallet);
-          await journal({ outcome: "ok", http_status: 200, pages: listing.pages, count: listing.positions.length, complete: listing.complete });
+          const attemptId = (await journal({ outcome: "ok", http_status: 200, pages: listing.pages, count: listing.positions.length, complete: listing.complete })).rows[0]!.id;
           const fetchedAt = new Date(this.now());
-          await c.query(
-            `UPDATE positions_read_state SET fetched_at = $2, positions = $3, complete = $4, pages = $5, consecutive_failures = 0, backoff_until = NULL
-              WHERE wallet = $1`,
-            [key, fetchedAt, JSON.stringify(listing.positions), listing.complete, listing.pages]
+          const updated = await c.query<StateRow>(
+            `UPDATE positions_read_state SET fetched_at = $2, positions = $3, complete = $4, pages = $5, consecutive_failures = 0, backoff_until = NULL,
+                    state_version = state_version + 1, fetched_attempt_id = $6
+              WHERE wallet = $1
+              RETURNING fetched_at, complete, consecutive_failures, last_error_at, backoff_until, state_version, fetched_attempt_id`,
+            [key, fetchedAt, JSON.stringify(listing.positions), listing.complete, listing.pages, attemptId]
           );
           const read: PositionsRead = {
-            listing, origin: "live", fetched_at: fetchedAt.toISOString(), age_seconds: 0, stale: false, complete: listing.complete, last_error: null, backoff_until: null
+            listing, origin: "live", fetched_at: fetchedAt.toISOString(), age_seconds: 0, stale: false, complete: listing.complete, last_error: null, backoff_until: null,
+            reference: referenceOf(updated.rows[0])
           };
           return { kind: "ok", read, recovered: st?.consecutive_failures ?? 0 };
         } catch (err) {
@@ -245,7 +279,7 @@ export class PositionsReader {
           const backoffUntil = transient ? new Date(this.now() + computeBackoffMs(failures, info?.retry_after_seconds ?? null, this.random)) : null;
           await c.query(
             `UPDATE positions_read_state SET consecutive_failures = $2, backoff_until = $3, last_error = $4, last_error_at = $5,
-                    failures_total = failures_total + 1, rate_limited_total = rate_limited_total + $6
+                    failures_total = failures_total + 1, rate_limited_total = rate_limited_total + $6, state_version = state_version + 1
               WHERE wallet = $1`,
             [key, failures, backoffUntil, JSON.stringify(info ?? { kind: "unknown", http_status: null, retry_after_seconds: null, sdk_error: null }), new Date(this.now()), info?.kind === "rate_limited" ? 1 : 0]
           );
@@ -293,7 +327,7 @@ export class PositionsReader {
 
 async function loadState(q: Queryable, key: string): Promise<StateRow | null> {
   const { rows } = await q.query<StateRow>(
-    `SELECT fetched_at, positions, complete, pages, consecutive_failures, backoff_until, last_error, last_error_at
+    `SELECT fetched_at, positions, complete, pages, consecutive_failures, backoff_until, last_error, last_error_at, state_version, fetched_attempt_id
        FROM positions_read_state WHERE wallet = $1`,
     [key]
   );
@@ -310,14 +344,15 @@ function fromState(st: StateRow, origin: "live" | "cache", stale: boolean, now: 
     stale,
     complete: st.complete === true,
     last_error: stale ? info : null,
-    backoff_until: backoffUntil ? backoffUntil.toISOString() : null
+    backoff_until: backoffUntil ? backoffUntil.toISOString() : null,
+    reference: referenceOf(st)
   };
 }
 
 /** État partagé pour l'observation (CLI) : aucune requête Polymarket. */
 export async function readStateSummary(q: Queryable): Promise<Record<string, unknown>[]> {
   const { rows } = await q.query(
-    `SELECT wallet, fetched_at, ROUND(EXTRACT(EPOCH FROM now() - fetched_at))::int AS age_seconds, complete, pages,
+    `SELECT wallet, state_version, fetched_attempt_id, fetched_at, ROUND(EXTRACT(EPOCH FROM now() - fetched_at))::int AS age_seconds, complete, pages,
             jsonb_array_length(COALESCE(positions, '[]'::jsonb)) AS positions_count, consecutive_failures, backoff_until,
             last_error, last_error_at, last_attempt_at, attempts_total, failures_total, rate_limited_total,
             served_cache_total, served_stale_total, skipped_backoff_total, counters_since

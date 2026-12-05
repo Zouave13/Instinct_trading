@@ -64,6 +64,13 @@ async function lectures(db: Db) {
   return {
     maintenant: new Date().toISOString(),
     etat_partage: (await readStateSummary(db)).map(compactReadState),
+    // Dernières requêtes réelles (journal) : pour comparer une réponse d'API (read_attempt_id) à la requête qui l'a produite.
+    dernieres_requetes: (
+      await db.query(
+        `SELECT id, at, duration_ms, purpose, component, outcome, http_status, positions_count, diagnostic->>'cf-ray' AS cf_ray
+           FROM positions_read_attempts ORDER BY id DESC LIMIT 20`
+      )
+    ).rows,
     sante: (
       await db.query(
         `SELECT component, status, status_since, updated_at, details FROM component_health

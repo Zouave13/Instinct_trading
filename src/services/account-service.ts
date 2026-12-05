@@ -7,7 +7,7 @@ import { UpstreamUnavailableError } from "../polymarket/port.js";
 import type { OpenOrdersView } from "../polymarket/port.js";
 import { externalBuyCommitment, externalOpenOrders, ledgerPositions, paperCash, presentOrder } from "./ledger.js";
 import type { OrderRow } from "./ledger.js";
-import { decisionUsability } from "./positions-freshness.js";
+import { evaluateDecision } from "./positions-freshness.js";
 import type { PositionsRead, PositionsReader } from "./positions-reader.js";
 import { READ_POLICIES } from "./positions-reader.js";
 import type { PositionView } from "./positions.js";
@@ -319,7 +319,8 @@ export class AccountService {
         backoff_until: read.backoff_until
       },
       // Décision de portefeuille fondée sur ces positions : à SUSPENDRE si usable = false (raisons explicites).
-      decision: decisionUsability({ ageSeconds: read.age_seconds, complete: read.complete, stale: read.stale, fillsSince }),
+      // Même évaluation que GET /v1/status (positions_data.decision), sur la référence commune de cette réponse.
+      decision: evaluateDecision(read.reference, fillsSince),
       note: "Le Data API peut avoir quelques secondes de retard sur le CLOB. size/shares = parts détenues ; invested_usd = dollars investis (frais compris).",
       view,
       held_total: all.length,
