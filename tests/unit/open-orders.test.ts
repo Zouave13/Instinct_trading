@@ -181,14 +181,26 @@ describe("lecture des positions : un seul niveau de réessai (aucun réessai du 
     const urls: string[] = [];
     const fetch429 = (async (input: string | URL | Request) => {
       urls.push(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-      return new Response("", { status: 429 });
+      // Réponse telle qu'observée en production : corps vide, sans Retry-After, servie par CloudFront derrière Cloudflare.
+      return new Response("", {
+        status: 429,
+        headers: { "cf-ray": "a64bcf238b811125-HEL", "x-cache": "Error from cloudfront", "x-amz-cf-pop": "HEL50-P1", server: "cloudflare", "content-length": "0", "set-cookie": "__cf_bm=secretcookie" }
+      });
     }) as typeof fetch;
-    const { logger } = capturingLogger();
+    const { logger, logs } = capturingLogger();
     const market = new SdkMarketData(logger, { fetchImpl: fetch429 });
-    await expect(market.getPositions(PROXY)).rejects.toMatchObject({
+    let err: unknown;
+    await market.getPositions(PROXY).catch((e: unknown) => (err = e));
+    expect(err).toMatchObject({
       operation: "positions",
-      upstream: { kind: "rate_limited", http_status: 429, retry_after_seconds: null, sdk_error: "RateLimitError" }
+      upstream: { kind: "rate_limited", http_status: 429, retry_after_seconds: null, sdk_error: "RateLimitError" },
+      // En-têtes de diagnostic en liste blanche (pour un dossier au support) ; jamais de cookie.
+      diagnostic: { http_status: 429, "cf-ray": "a64bcf238b811125-HEL", "x-cache": "Error from cloudfront", "x-amz-cf-pop": "HEL50-P1", server: "cloudflare", body_bytes: 0 }
     });
+    expect(JSON.stringify((err as { diagnostic: unknown }).diagnostic)).not.toContain("secretcookie");
+    logger.error({ err, job: "live_snapshot" }, "tâche périodique en échec");
+    expect(JSON.parse(logs.at(-1)!).err.diagnostic).toMatchObject({ "cf-ray": "a64bcf238b811125-HEL" });
+    expect(logs.at(-1)).not.toContain("secretcookie");
     expect(urls).toHaveLength(1); // le SDK aurait sinon refait 2 essais rapprochés
     expect(new URL(urls[0]!).searchParams.get("limit")).toBe("500");
   });

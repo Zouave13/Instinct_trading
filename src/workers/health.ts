@@ -40,16 +40,25 @@ const BAD = new Set(["degraded", "error"]);
  * Limite : si le worker lui-même est arrêté, aucune alerte ne peut partir d'ici (voir GET /health/worker).
  */
 export class HealthWatch {
-  constructor(private readonly deps: { db: Db; notifier: Notifier; graceSeconds?: number }) {}
+  constructor(
+    private readonly deps: {
+      db: Db;
+      notifier: Notifier;
+      graceSeconds?: number;
+      /** Composants notifiés par un incident regroupé (voir incidents.ts) : exclus des alertes par composant. */
+      excludeComponents?: string[];
+    }
+  ) {}
 
   async check(): Promise<{ alerted: number; recovered: number }> {
     const grace = this.deps.graceSeconds ?? 60;
     const { rows } = await this.deps.db.query<{ component: string; status: string; alerted_status: string | null; status_since: Date; details: Record<string, unknown> }>(
       `SELECT component, status, alerted_status, status_since, details FROM component_health
-        WHERE (status IN ('degraded', 'error') AND status_since < now() - make_interval(secs => $1::double precision)
+        WHERE ((status IN ('degraded', 'error') AND status_since < now() - make_interval(secs => $1::double precision)
                AND alerted_status IS DISTINCT FROM status)
-           OR (status NOT IN ('degraded', 'error') AND alerted_status IS NOT NULL)`,
-      [grace]
+           OR (status NOT IN ('degraded', 'error') AND alerted_status IS NOT NULL))
+          AND component <> ALL($2::text[])`,
+      [grace, this.deps.excludeComponents ?? []]
     );
     let alerted = 0;
     let recovered = 0;

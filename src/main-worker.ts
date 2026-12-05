@@ -4,7 +4,8 @@ import { ensureTelegramPrincipal } from "./security/principals.js";
 import { GrammyTelegramClient } from "./telegram/client.js";
 import { TelegramCommands } from "./telegram/commands.js";
 import { CallbackDelivery } from "./workers/callbacks.js";
-import { clearJobError, HealthWatch, setHealth, setJobError } from "./workers/health.js";
+import { HealthWatch, setHealth } from "./workers/health.js";
+import { IncidentWatch, POSITIONS_FAMILY } from "./workers/incidents.js";
 import { acquireWorkerLock, workerLockHeld } from "./workers/lock.js";
 import { MarketWatch } from "./workers/market-watch.js";
 import { checkSessionKeyExpiry } from "./workers/session-key.js";
@@ -13,7 +14,12 @@ import { snapshotPaperPortfolio } from "./workers/portfolio.js";
 import { PriceAlerts } from "./workers/price-alerts.js";
 import { Reconciler } from "./workers/reconciler.js";
 import { maybeSendNoonReport } from "./workers/report.js";
+import type { JobOptions } from "./workers/scheduler.js";
+import { JobScheduler } from "./workers/scheduler.js";
 import { TelegramWorker } from "./workers/telegram-worker.js";
+import { isTransientUpstream } from "./polymarket/port.js";
+import { writeHourlyReports } from "./services/observation.js";
+import { sharedBackoffUntil } from "./services/positions-reader.js";
 import { TELEGRAM_WEBHOOK_PATH } from "./api/routes/telegram-webhook.js";
 
 const HEARTBEAT_FILE = process.env.WORKER_HEARTBEAT_FILE ?? "/tmp/dtrader-worker-heartbeat";
@@ -42,41 +48,14 @@ lockClient.on("end", () => {
   if (!stopping) lockLost("connexion du verrou fermée");
 });
 
-const timers: NodeJS.Timeout[] = [];
-const running = new Set<Promise<unknown>>();
+const scheduler = new JobScheduler({ db, logger });
+const running = scheduler.running;
 
 /** Démarrage étalé (min + jitter) des tâches qui lisent Polymarket : pas de rafale de lectures au démarrage. */
 const staggerMs = (minSeconds: number, spreadSeconds: number) => Math.round((minSeconds + Math.random() * spreadSeconds) * 1000);
 
-function every(name: string, seconds: number, fn: () => Promise<unknown>, runAtStart = true, startDelayMs = 0) {
-  let busy = false;
-  let failed = false;
-  const tick = () => {
-    if (stopping || busy) return;
-    busy = true;
-    const p = fn()
-      .then(async () => {
-        if (failed) {
-          failed = false;
-          await clearJobError(db, name).catch(() => undefined);
-        }
-      })
-      .catch(async (err) => {
-        failed = true;
-        logger.error({ err, job: name }, "tâche périodique en échec");
-        await setJobError(db, name).catch(() => undefined);
-      })
-      .finally(() => {
-        busy = false;
-        running.delete(p);
-      });
-    running.add(p);
-  };
-  timers.push(setInterval(tick, seconds * 1000));
-  if (runAtStart) {
-    if (startDelayMs > 0) timers.push(setTimeout(tick, startDelayMs));
-    else tick();
-  }
+function every(name: string, seconds: number, fn: () => Promise<unknown>, runAtStart = true, startDelayMs = 0, recoveryDelayMs?: JobOptions["recoveryDelayMs"]) {
+  scheduler.every(name, seconds, fn, { runAtStart, startDelayMs, ...(recoveryDelayMs ? { recoveryDelayMs } : {}) });
 }
 
 // Reprise après arrêt : aucune resoumission.
@@ -98,10 +77,17 @@ if (rt.trading) {
   });
   every("reconciler", config.WORKER_RECONCILE_INTERVAL_SECONDS, () => reconciler.run());
   // Premier instantané 20 à 35 s après le démarrage (et non pendant la rafale initiale), puis toutes les 5 min.
+  // Après un échec passager : UNE reprise planifiée à la fin de la pause commune (+ jitter), avant le cycle suivant ;
+  // chaque exécution envoie au plus une requête et aucune pendant la pause (règle unique, voir positions-reader.ts).
+  const wallet = rt.trading.walletAddress;
   every("live_snapshot", 300, async () => {
     await reconciler.snapshot();
     await setHealth(db, "live_snapshot", "ok");
-  }, true, staggerMs(20, 15));
+  }, true, staggerMs(20, 15), async (err) => {
+    if (!isTransientUpstream(err)) return null;
+    const until = await sharedBackoffUntil(db, wallet);
+    return Math.max((until?.getTime() ?? 0) - Date.now(), 5_000) + Math.floor(Math.random() * 3_000);
+  });
 } else {
   await setHealth(db, "reconciler", "disabled", { reason: "signer non configuré" });
 }
@@ -172,6 +158,10 @@ if (config.TELEGRAM_MODE !== "disabled" && config.secrets.telegramBotToken) {
   await setHealth(db, "telegram_webhook", "disabled", { reason: "TELEGRAM_MODE=disabled ou token absent" });
 }
 
+// Rapport d'observation horaire des lectures de positions, calculé depuis les données persistantes (aucune requête
+// Polymarket) et enregistré en base ; rattrapage des 24 dernières heures manquantes au démarrage.
+every("observation_report", 3600, () => writeHourlyReports(db), true, staggerMs(90, 60));
+
 every("housekeeping", 3600, async () => {
   await db.query("DELETE FROM discovery_refs WHERE expires_at < now() - interval '7 days'");
   await db.query("DELETE FROM telegram_pending_actions WHERE expires_at < now() - interval '1 day'");
@@ -183,13 +173,22 @@ every("housekeeping", 3600, async () => {
   await db.query("DELETE FROM event_outbox WHERE status = 'dead' AND created_at < now() - interval '90 days'");
   await db.query("DELETE FROM balance_snapshots WHERE as_of < now() - interval '90 days'");
   await db.query("DELETE FROM portfolio_snapshots WHERE as_of < now() - interval '400 days'");
+  await db.query("DELETE FROM positions_read_attempts WHERE at < now() - interval '30 days'");
+  await db.query("DELETE FROM observation_reports WHERE period_start < now() - interval '180 days'");
+  await db.query("DELETE FROM incidents WHERE closed_at < now() - interval '365 days'");
 });
 if (rt.trading?.signerKind === "session_key") {
   every("session_key_expiry", 3600, () => checkSessionKeyExpiry(db, config.POLYMARKET_SESSION_KEY_EXPIRES_AT ?? null));
 }
 // Alerte Telegram + événement system.degraded sur dégradation durable d'un composant, puis rétablissement.
-const healthWatch = new HealthWatch({ db, notifier: services.notifier });
-every("health_watch", 60, () => healthWatch.check(), false);
+// Lecture des positions : un incident regroupé (polymarket_positions + live_snapshot), alerte après 3 min, rappel
+// au plus toutes les 30 min, un seul rétablissement confirmé ; les autres composants gardent leurs alertes distinctes.
+const healthWatch = new HealthWatch({ db, notifier: services.notifier, excludeComponents: POSITIONS_FAMILY.components });
+const incidentWatch = new IncidentWatch({ db, notifier: services.notifier });
+every("health_watch", 60, async () => {
+  await healthWatch.check();
+  await incidentWatch.check();
+}, false);
 // Exclusivité vérifiée toutes les 15 s sur la connexion du verrou (au-delà des événements de connexion).
 every("worker_lock", 15, async () => {
   if (!stopping && !(await workerLockHeld(lockClient))) lockLost("verrou absent de pg_locks pour cette session");
@@ -207,7 +206,7 @@ async function shutdown(signal: string) {
   if (stopping) return;
   stopping = true;
   logger.info({ signal }, "arrêt gracieux du worker");
-  for (const t of timers) clearInterval(t);
+  scheduler.stop();
   const timeout = new Promise((r) => setTimeout(r, 20_000));
   await Promise.race([Promise.allSettled([...running]), timeout]);
   await setHealth(db, "worker", "disabled", { reason: "arrêt" }).catch(() => undefined);

@@ -80,11 +80,15 @@ describe("lectures de positions indisponibles ou incomplètes : décisions dépe
     const r = await h.app.inject({ method: "GET", url: "/v1/positions?account=live", headers: auth(token) });
     expect(r.statusCode).toBe(502);
     expect(r.json().error).toMatchObject({ code: "upstream_indisponible", retryable: true });
-    expect(r.json().error.details.upstream).toEqual({ kind: "rate_limited", http_status: 429, retry_after_seconds: 12, sdk_error: "RateLimitError" });
+    // Délai de reprise = fin de la pause commune : au moins le Retry-After (12 s), au plus la pause du 1er échec (15 s).
+    const up = r.json().error.details.upstream;
+    expect(up).toMatchObject({ kind: "rate_limited", http_status: 429, sdk_error: "RateLimitError" });
+    expect(up.retry_after_seconds).toBeGreaterThanOrEqual(12);
+    expect(up.retry_after_seconds).toBeLessThanOrEqual(15);
     const principal = await ensureTelegramPrincipal(h.db);
     const cmd = new TelegramCommands({ db: h.db, services: h.services, principal, allowedUserIds: ["1"], allowedChatIds: ["1"] });
     const tg = await cmd.handle({ updateId: 1, chatId: "1", userId: "1", text: "/positions live", chatType: "private" });
-    expect(tg).toContain("[cause : rate_limited HTTP 429, reprise dans 12 s]");
+    expect(tg).toMatch(/\[cause : rate_limited HTTP 429, reprise dans 1[1-5] s\]/);
     expect(tg).not.toMatch(/Erreur interne/);
   });
 });

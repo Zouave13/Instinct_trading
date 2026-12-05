@@ -27,7 +27,7 @@ if (!/^0x[0-9a-fA-F]{40}$/.test(wallet)) {
 }
 const logger = createLogger("silent", "positions-probe");
 const db = createPool(config.DATABASE_URL, 2);
-const reader = new PositionsReader({ db, market: new SdkMarketData(logger), logger });
+const reader = new PositionsReader({ db, market: new SdkMarketData(logger), logger, component: "cli" });
 const RAW_URL = `https://data-api.polymarket.com/v2/positions?user=${wallet}&limit=500`;
 const SAFE_HEADERS = /^(retry-after|x-ratelimit-[a-z-]+|ratelimit[a-z-]*|cf-ray|cf-cache-status|x-cache|server)$/i;
 

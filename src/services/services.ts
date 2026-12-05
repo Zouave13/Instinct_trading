@@ -4,12 +4,14 @@ import type { Db } from "../persistence/db.js";
 import { getSystemState } from "../persistence/system-state.js";
 import type { MarketDataPort, TradingPort } from "../polymarket/port.js";
 import { getActiveRiskConfig, summarizePolicy } from "../risk/config.js";
+import { isExposureLimitActive } from "../risk/engine.js";
 import { AccountService } from "./account-service.js";
 import { AdminService } from "./admin-service.js";
 import { LiveGateService } from "./live-gate.js";
 import { MarketService } from "./market-service.js";
 import { Notifier } from "./notifier.js";
 import { OrderService } from "./order-service.js";
+import { positionsDataStatus } from "./positions-freshness.js";
 import { PositionsReader } from "./positions-reader.js";
 
 export const SERVICE_VERSION = "0.1.0";
@@ -33,13 +35,13 @@ export type Services = {
   status(): Promise<Record<string, unknown>>;
 };
 
-export function buildServices(deps: { db: Db; config: AppConfig; logger: Logger; marketData: MarketDataPort; trading: TradingPort | null }): Services {
+export function buildServices(deps: { db: Db; config: AppConfig; logger: Logger; marketData: MarketDataPort; trading: TradingPort | null; component?: string }): Services {
   const { db, config, logger, marketData, trading } = deps;
   const notifier = new Notifier({ callbacksEnabled: Boolean(config.CALLBACK_URL), alertChatId: config.TELEGRAM_ALERT_CHAT_ID ?? config.TELEGRAM_ALLOWED_CHAT_IDS[0] ?? null });
   const liveGate = new LiveGateService(config, marketData, trading);
   const timezone = config.REPORT_TIMEZONE ?? "UTC";
   const orders = new OrderService({ db, logger, market: marketData, trading, notifier, liveGate, timezone });
-  const positionsReader = new PositionsReader({ db, market: marketData, logger });
+  const positionsReader = new PositionsReader({ db, market: marketData, logger, component: deps.component ?? "inconnu" });
   return {
     config,
     notifier,
@@ -109,6 +111,10 @@ export function buildServices(deps: { db: Db; config: AppConfig; logger: Logger;
         callbacks_enabled: Boolean(config.CALLBACK_URL),
         report_timezone: config.REPORT_TIMEZONE ?? null,
         components: rows.map((r) => ({ component: r.component, status: r.status, details: r.details, updated_at: r.updated_at.toISOString() })),
+        // Positions Polymarket : état réel, incident regroupé et usages autorisés opération par opération.
+        positions_data: await positionsDataStatus(db, trading?.walletAddress ?? config.POLYMARKET_WALLET_ADDRESS ?? null, {
+          exposureLimitActive: isExposureLimitActive(cfg.config)
+        }),
         as_of: new Date().toISOString()
       };
     }

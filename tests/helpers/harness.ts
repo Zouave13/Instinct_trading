@@ -59,7 +59,7 @@ export async function makeHarness(opts: { env?: Record<string, string>; withTrad
   const { logger, logs } = capturingLogger();
   const market = new FakeMarketData();
   const trading = opts.withTrading ? new FakeTrading() : null;
-  const services = buildServices({ db, config, logger, marketData: market, trading });
+  const services = buildServices({ db, config, logger, marketData: market, trading, component: "test" });
   const app = await buildApp({ db, config, logger, services });
   await app.ready();
   return {

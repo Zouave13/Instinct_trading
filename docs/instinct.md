@@ -113,6 +113,17 @@ Politique de l'utilisateur (2026-12-04) : « Tous marchés éligibles ; stratég
   - `read.origin` (`live` ou `cache`) et `read.age_seconds` : une lecture de moins de 15 s peut être réutilisée ;
   - `stale: true` (et `read.stale`) : Polymarket est indisponible ; la dernière lecture, de moins de 15 min, est servie avec sa cause (`read.last_error`) et l'heure de la prochaine lecture permise (`read.backoff_until`). **Ne pas décider sur une réponse `stale: true`** ;
   - au-delà de 15 min sans lecture réussie : `502 upstream_indisponible`, avec `details.upstream.retry_after_seconds` = délai restant de la pause.
+- Fraîcheur utilisable par opération (compte réel). `GET /v1/status` → `positions_data` donne l'état réel (`fraiche`, `perimee`, `indisponible`), l'âge, l'échec en cours, l'incident ouvert et la règle de chaque opération (`usage`) :
+
+  | Opération | Données de positions nécessaires | Si elles manquent |
+  |---|---|---|
+  | Lecture informative (`GET /v1/positions`) | aucune exigence : servie avec son âge | marquée `stale: true` (moins de 15 min), puis 502 |
+  | Décision de portefeuille (Instinct) | lecture complète de moins de 360 s, aucun échec en cours, aucune exécution DTrader depuis la lecture | **suspendre** : `decision.usable = false` dans `GET /v1/positions`, `usage.decision_portefeuille.autorisee = false` dans `/v1/status`, raisons en clair |
+  | Achat | aucune avec les plafonds désactivés (cash et ordres ouverts relus en direct) ; instantané complet de moins de 15 min si une limite d'exposition est active | refus `503 donnees_perimees` (limite active) |
+  | Vente | aucune : parts détenues relues en direct au CLOB | refus si la lecture CLOB échoue |
+  | Suivi | instantanés datés de la lecture | les interruptions restent visibles |
+
+  Une position manquante n'est jamais comptée pour zéro, et une réponse `stale: true` ne doit jamais fonder une décision.
 - `GET /v1/strategies` donne, par `strategy_id` :
   - les ordres par état : actifs, exécutés, partiels, rejetés, non exécutés, incertains ;
   - les flux : achats, ventes, frais, cash réservé ;

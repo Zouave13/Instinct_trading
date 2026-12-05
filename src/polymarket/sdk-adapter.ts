@@ -33,7 +33,8 @@ import type {
   PreparedOrder,
   TradingPort
 } from "./port.js";
-import { UncertainSubmissionError, UpstreamUnavailableError } from "./port.js";
+import { DIAGNOSTIC_HEADERS, UncertainSubmissionError, UpstreamUnavailableError } from "./port.js";
+import type { UpstreamDiagnostic } from "./port.js";
 import type {
   Clarification,
   GeoblockResult,
@@ -71,6 +72,18 @@ function timeoutFetch(defaultTimeoutMs: number): typeof fetch {
     if (init?.signal) signals.push(init.signal);
     return fetch(input, { ...init, signal: AbortSignal.any(signals), redirect: "error" });
   };
+}
+
+/** En-têtes de diagnostic d'une réponse en échec (liste blanche) ; le corps n'est jamais lu ici. */
+function diagnosticFrom(res: Response): UpstreamDiagnostic {
+  const d: UpstreamDiagnostic = { http_status: res.status };
+  for (const h of DIAGNOSTIC_HEADERS) {
+    const v = res.headers.get(h);
+    if (v !== null) d[h] = v.slice(0, 200);
+  }
+  const len = res.headers.get("content-length");
+  if (len !== null && /^\d+$/.test(len)) d.body_bytes = Number(len);
+  return d;
 }
 
 function isNotFound(err: unknown): boolean {
@@ -249,11 +262,23 @@ export function normalizeTrade(raw: unknown): UpstreamTrade {
 export class SdkMarketData implements MarketDataPort {
   private readonly client: LooseClient;
 
+  /** Dernière réponse en échec de la Data API (en-têtes de diagnostic en liste blanche, aucun corps). */
+  private lastDataApiFailure: UpstreamDiagnostic | null = null;
+
   constructor(
     private readonly logger: Logger,
     opts: { fetchImpl?: typeof fetch } = {}
   ) {
-    this.client = createPublicClient({ fetch: opts.fetchImpl ?? timeoutFetch(READ_TIMEOUT_MS) }) as unknown as LooseClient;
+    const base = opts.fetchImpl ?? timeoutFetch(READ_TIMEOUT_MS);
+    const capturing: typeof fetch = async (input, init) => {
+      const res = await base(input, init);
+      if (res.status >= 400) {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (new URL(url).hostname === "data-api.polymarket.com") this.lastDataApiFailure = diagnosticFrom(res);
+      }
+      return res;
+    };
+    this.client = createPublicClient({ fetch: capturing }) as unknown as LooseClient;
   }
 
   async searchMarkets(query: string, opts: { limit: number; includeClosed: boolean }): Promise<NormalizedMarket[]> {
@@ -381,6 +406,7 @@ export class SdkMarketData implements MarketDataPort {
    * jamais multipliés par ceux du SDK.
    */
   async getPositions(wallet: string): Promise<PositionListing> {
+    this.lastDataApiFailure = null;
     try {
       const positions: UpstreamPosition[] = [];
       const pag = this.client.listPositions!({ user: wallet, pageSize: POSITIONS_PAGE_SIZE }, { retries: 0 }) as AsyncIterable<{ items: unknown[]; hasMore?: boolean; limitReached?: boolean }>;
@@ -402,7 +428,12 @@ export class SdkMarketData implements MarketDataPort {
       }
       return { positions, complete, pages };
     } catch (err) {
-      wrapRead(err, "positions");
+      try {
+        wrapRead(err, "positions");
+      } catch (wrapped) {
+        if (wrapped instanceof UpstreamUnavailableError) wrapped.diagnostic = this.lastDataApiFailure;
+        throw wrapped;
+      }
     }
   }
 

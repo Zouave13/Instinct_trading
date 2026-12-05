@@ -18,6 +18,8 @@ import { setHealth } from "../workers/health.js";
  * Santé : composant « polymarket_positions » (degraded/error tant que l'échec dure ; alerte si durable).
  */
 export type ReadPolicy = {
+  /** Usage (journalisé avec chaque requête). */
+  name: "display" | "snapshot" | "probe";
   /** Âge maximal d'une lecture partagée réutilisée sans nouvel appel (ms). */
   maxAgeMs: number;
   /** Polymarket indisponible ou en pause : âge maximal d'une lecture servie PÉRIMÉE, marquée stale (0 = jamais). */
@@ -28,17 +30,19 @@ export type ReadPolicy = {
   maxAttempts: number;
 };
 
+/**
+ * UNE seule règle de reprise : après un échec passager, la prochaine requête (de qui que ce soit) a lieu à la fin de la
+ * pause commune ; chaque appel envoie au plus UNE requête et n'attend pas. Le worker planifie un instantané de reprise
+ * à la fin de la pause (voir scheduler.ts) ; la pause croît de 7,5-15 s jusqu'à 5 min au plus (cadence normale).
+ */
 export const READ_POLICIES = {
   /** Affichage (API, Telegram, CLI) : cache 15 s ; sinon une requête au plus, sans attente ; en échec, dernière
    *  lecture de moins de 15 min servie PÉRIMÉE (stale: true, âge et cause), sinon erreur classée. */
-  display: { maxAgeMs: 15_000, staleFallbackMs: 15 * 60_000, waitBackoffMs: 0, maxAttempts: 1 },
-  /** Instantané du worker (base des contrôles d'exposition) : lecture de moins de 30 s, JAMAIS périmée. Reprise
-   *  bornée DANS le cycle : après un échec passager, nouvel essai à la fin de la pause commune (+ jitter), 3 requêtes
-   *  au plus, attente cumulée de 150 s au plus (moins que l'intervalle de 5 min) ; une lecture réussie entre-temps par
-   *  l'API est reprise sans nouvelle requête. Au-delà : échec du cycle (santé en erreur, alerte si l'état dure). */
-  snapshot: { maxAgeMs: 30_000, staleFallbackMs: 0, waitBackoffMs: 150_000, maxAttempts: 3 },
+  display: { name: "display", maxAgeMs: 15_000, staleFallbackMs: 15 * 60_000, waitBackoffMs: 0, maxAttempts: 1 },
+  /** Instantané du worker : lecture de moins de 30 s, JAMAIS périmée ; une requête au plus (hors pause commune). */
+  snapshot: { name: "snapshot", maxAgeMs: 30_000, staleFallbackMs: 0, waitBackoffMs: 0, maxAttempts: 1 },
   /** Diagnostic manuel : une requête réelle (hors pause partagée), jamais de cache ni de donnée périmée. */
-  probe: { maxAgeMs: 0, staleFallbackMs: 0, waitBackoffMs: 0, maxAttempts: 1 }
+  probe: { name: "probe", maxAgeMs: 0, staleFallbackMs: 0, waitBackoffMs: 0, maxAttempts: 1 }
 } as const satisfies Record<string, ReadPolicy>;
 
 export type PositionsRead = {
@@ -60,7 +64,8 @@ export type PositionsRead = {
 /** Base de 15 s (pause de 7,5 à 15 s au 1er échec) : sur le serveur, deux 429 à 3-5 s d'écart, puis un succès
  *  22 s après un 429 ; une base plus courte consommait un essai dans la même fenêtre de limitation. */
 export const BACKOFF_BASE_MS = 15_000;
-export const BACKOFF_MAX_MS = 120_000;
+/** Plafond = cadence normale de l'instantané : un refus durable ne produit pas plus d'une requête par 5 min. */
+export const BACKOFF_MAX_MS = 300_000;
 /** Un Retry-After est toujours respecté, dans la limite d'une heure (valeur aberrante bornée). */
 export const RETRY_AFTER_MAX_MS = 3_600_000;
 const LOCK_TIMEOUT = "25s";
@@ -107,6 +112,8 @@ export class PositionsReader {
       db: Db;
       market: MarketDataPort;
       logger: Logger;
+      /** Processus appelant (api, worker, cli), journalisé avec chaque requête. */
+      component?: string;
       now?: () => number;
       random?: () => number;
       sleep?: (ms: number) => Promise<void>;
@@ -144,7 +151,7 @@ export class PositionsReader {
       if (attempts >= policy.maxAttempts) return this.fallback(key, st, policy, lastErr, now);
       attempts++;
       try {
-        return await this.fetchShared(key, wallet);
+        return await this.fetchShared(key, wallet, policy.name);
       } catch (err) {
         if (err instanceof SharedBackoffActive) {
           attempts--; // aucune requête envoyée : la boucle relit l'état (attente ou repli)
@@ -178,16 +185,16 @@ export class PositionsReader {
   }
 
   /** Une seule lecture en vol par wallet dans ce processus ; les appels concurrents la partagent. */
-  private fetchShared(key: string, wallet: string): Promise<PositionsRead> {
+  private fetchShared(key: string, wallet: string, purpose: ReadPolicy["name"]): Promise<PositionsRead> {
     let p = this.inflight.get(key);
     if (!p) {
-      p = this.fetchLocked(key, wallet).finally(() => this.inflight.delete(key));
+      p = this.fetchLocked(key, wallet, purpose).finally(() => this.inflight.delete(key));
       this.inflight.set(key, p);
     }
     return p;
   }
 
-  private async fetchLocked(key: string, wallet: string): Promise<PositionsRead> {
+  private async fetchLocked(key: string, wallet: string, purpose: ReadPolicy["name"]): Promise<PositionsRead> {
     const { db, market, logger } = this.deps;
     const requestedAt = this.now();
     let outcome: FetchOutcome;
@@ -205,8 +212,18 @@ export class PositionsReader {
            ON CONFLICT (wallet) DO UPDATE SET last_attempt_at = EXCLUDED.last_attempt_at, attempts_total = positions_read_state.attempts_total + 1`,
           [key, new Date(now)]
         );
+        const journal = (row: { outcome: string; http_status: number | null; pages?: number; count?: number; complete?: boolean; diagnostic?: unknown }) =>
+          c.query(
+            `INSERT INTO positions_read_attempts (at, duration_ms, purpose, component, outcome, http_status, pages, positions_count, complete, diagnostic)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+            [
+              new Date(now), Math.max(0, this.now() - now), purpose, this.deps.component ?? "inconnu", row.outcome, row.http_status,
+              row.pages ?? null, row.count ?? null, row.complete ?? null, row.diagnostic ? JSON.stringify(row.diagnostic) : null
+            ]
+          );
         try {
           const listing = await market.getPositions(wallet);
+          await journal({ outcome: "ok", http_status: 200, pages: listing.pages, count: listing.positions.length, complete: listing.complete });
           const fetchedAt = new Date(this.now());
           await c.query(
             `UPDATE positions_read_state SET fetched_at = $2, positions = $3, complete = $4, pages = $5, consecutive_failures = 0, backoff_until = NULL
@@ -220,6 +237,10 @@ export class PositionsReader {
         } catch (err) {
           const transient = isTransientUpstream(err);
           const info = err instanceof UpstreamUnavailableError ? err.upstream : null;
+          await journal({
+            outcome: info?.kind ?? "unknown", http_status: info?.http_status ?? null,
+            diagnostic: err instanceof UpstreamUnavailableError ? err.diagnostic : null
+          });
           const failures = transient ? (st?.consecutive_failures ?? 0) + 1 : (st?.consecutive_failures ?? 0);
           const backoffUntil = transient ? new Date(this.now() + computeBackoffMs(failures, info?.retry_after_seconds ?? null, this.random)) : null;
           await c.query(
@@ -303,4 +324,10 @@ export async function readStateSummary(q: Queryable): Promise<Record<string, unk
        FROM positions_read_state ORDER BY wallet`
   );
   return rows;
+}
+
+/** Fin de la pause commune en cours pour un wallet (null : aucune pause), pour planifier une reprise. */
+export async function sharedBackoffUntil(q: Queryable, wallet: string): Promise<Date | null> {
+  const { rows } = await q.query<{ backoff_until: Date | null }>("SELECT backoff_until FROM positions_read_state WHERE wallet = $1", [wallet.toLowerCase()]);
+  return rows[0]?.backoff_until ?? null;
 }

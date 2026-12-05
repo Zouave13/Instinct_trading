@@ -4,6 +4,7 @@ import { UpstreamUnavailableError } from "../../src/polymarket/port.js";
 import type { PositionListing, UpstreamPosition } from "../../src/polymarket/types.js";
 import { ensureTelegramPrincipal } from "../../src/security/principals.js";
 import type { ReadPolicy } from "../../src/services/positions-reader.js";
+import { SNAPSHOT_INTERVAL_SECONDS } from "../../src/services/observation.js";
 import { BACKOFF_MAX_MS, computeBackoffMs, PositionsReader, READ_POLICIES, RETRY_AFTER_MAX_MS } from "../../src/services/positions-reader.js";
 import { TelegramCommands } from "../../src/telegram/commands.js";
 import { Reconciler } from "../../src/workers/reconciler.js";
@@ -171,63 +172,99 @@ describe("lectures de positions coordonnées (API et worker, base partagée)", (
     await expect(r.read(WALLET, snapshotNoWait)).rejects.toBeInstanceOf(UpstreamUnavailableError);
   });
 
-  it("instantané, cycle de 17:28 reproduit (deux 429) : reprise À LA FIN de la pause commune, dans le même cycle, sans attendre 5 min", async () => {
-    const { market, reader } = await setup();
-    market.script = [err429(), err429()]; // puis succès
-    const t0 = clock;
-    const read = await reader().read(WALLET, READ_POLICIES.snapshot);
-    expect(read).toMatchObject({ origin: "live", stale: false, complete: true });
-    expect(market.calls).toBe(3); // 3 requêtes au plus par cycle, aucun réessai du SDK en plus
-    // Pauses : fin de la pause commune + jitter (aléa fixé à 0,5) : 11,25 s puis 22,5 s, chacune + 0,5 s.
-    expect(sleeps).toEqual([11_750, 23_000]);
-    expect(clock - t0).toBeLessThan(60_000); // instantané rétabli en moins d'une minute, pas au cycle suivant
-    expect(warnLines()).toHaveLength(2); // chaque 429 reste journalisé avec sa cause
-    expect(await state()).toMatchObject({ consecutive_failures: 0, backoff_until: null });
-    expect(await health()).toBe("ok");
-  });
-
-  it("instantané, refus externe persistant : 3 requêtes espacées puis échec du cycle (jamais périmé) ; le cycle suivant respecte la pause", async () => {
+  it("instantané : une requête au plus par appel, aucune pendant la pause commune (délai restant indiqué), jamais périmé", async () => {
     const { market, reader } = await setup();
     const r = reader();
-    market.script = [err429(), err429(), err429(), err429()];
+    await r.read(WALLET, READ_POLICIES.snapshot);
+    clock += 60_000;
+    market.script = [err429(), err429()];
     await expect(r.read(WALLET, READ_POLICIES.snapshot)).rejects.toMatchObject({ upstream: { kind: "rate_limited", http_status: 429 } });
-    expect(market.calls).toBe(3);
-    expect(sleeps).toHaveLength(2);
-    expect(sleeps.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(READ_POLICIES.snapshot.waitBackoffMs);
-    expect(await state()).toMatchObject({ consecutive_failures: 3 });
-    expect(await health()).toBe("degraded"); // visible ; alerte si l'état dure au-delà du délai de grâce
-    // Cycle suivant (5 min plus tard) : pause expirée, une requête, 429 => pause plus longue (exponentielle).
-    clock += 300_000;
-    sleeps.length = 0;
-    market.script = [err429(), err429(), err429()];
-    await expect(r.read(WALLET, READ_POLICIES.snapshot)).rejects.toBeInstanceOf(UpstreamUnavailableError);
-    expect(market.calls).toBeLessThanOrEqual(6);
-    expect(sleeps.every((ms) => ms >= 30_000)).toBe(true); // pauses de 4e échec et au-delà : 30 s au moins
-  });
-
-  it("instantané : Retry-After plus long que le budget d'attente => aucune requête de plus dans ce cycle", async () => {
-    const { market, reader } = await setup();
-    market.script = [err429(200)];
-    await expect(reader().read(WALLET, READ_POLICIES.snapshot)).rejects.toMatchObject({ upstream: { kind: "rate_limited" } });
-    expect(market.calls).toBe(1);
+    expect(market.calls).toBe(2); // 1 succès + 1 refus ; aucune attente ni second essai dans l'appel
     expect(sleeps).toHaveLength(0);
+    clock += 5_000; // pause commune en cours (11,25 s avec l'aléa fixé à 0,5)
+    await expect(r.read(WALLET, READ_POLICIES.snapshot)).rejects.toMatchObject({
+      message: expect.stringContaining("aucune requête envoyée"), upstream: { retry_after_seconds: 7 }
+    });
+    expect(market.calls).toBe(2);
   });
 
-  it("instantané en attente : si l'API relit avec succès après la pause, l'instantané reprend cette lecture sans requête de plus", async () => {
+  it("règle unique, cycle de 18:00 reproduit (trois 429) : reprises à la fin de chaque pause, rétabli dès la première requête acceptée", async () => {
+    const { market, reader } = await setup();
+    const r = reader();
+    market.script = [err429(), err429(), err429()]; // puis succès
+    const t0 = clock;
+    const times: number[] = [];
+    for (;;) {
+      times.push(clock - t0);
+      try {
+        await r.read(WALLET, READ_POLICIES.snapshot);
+        break;
+      } catch {
+        // Reprise planifiée par le worker : fin de la pause commune + jitter (voir main-worker / scheduler.ts).
+        const until = Date.parse((await state())!.backoff_until);
+        clock = until + 1_500;
+      }
+    }
+    expect(market.calls).toBe(4);
+    expect(times.map((x) => Math.round(x / 1000))).toEqual([0, 13, 37, 83]); // pauses 11,25 s, 22,5 s, 45 s (+ 1,5 s)
+    expect(times.at(-1)!).toBeLessThan(SNAPSHOT_INTERVAL_SECONDS * 1000); // rétabli avant le cycle suivant
+    expect(await state()).toMatchObject({ consecutive_failures: 0, backoff_until: null });
+  });
+
+  it("refus durable (1 h) : requêtes bornées par la pause exponentielle, plafonnée à la cadence normale (5 min)", async () => {
+    const { market, reader } = await setup();
+    const r = reader();
+    market.script = Array.from({ length: 100 }, () => err429());
+    const t0 = clock;
+    while (clock - t0 < 3_600_000) {
+      await r.read(WALLET, READ_POLICIES.snapshot).catch(() => undefined);
+      const until = Date.parse((await state())!.backoff_until);
+      clock = Math.max(until, clock) + 1_500;
+    }
+    expect(market.calls).toBeLessThanOrEqual(24); // cadence normale : 12 par heure
+    expect(computeBackoffMs(12, null, () => 1)).toBe(BACKOFF_MAX_MS);
+    expect(BACKOFF_MAX_MS).toBe(SNAPSHOT_INTERVAL_SECONDS * 1000);
+  });
+
+  it("Retry-After respecté même au-delà de la cadence normale : aucune requête avant son terme", async () => {
+    const { market, reader } = await setup();
+    const r = reader();
+    market.script = [err429(600)];
+    await expect(r.read(WALLET, READ_POLICIES.snapshot)).rejects.toMatchObject({ upstream: { kind: "rate_limited" } });
+    clock += 599_000;
+    await expect(r.read(WALLET, READ_POLICIES.snapshot)).rejects.toMatchObject({ upstream: { retry_after_seconds: 1 } });
+    expect(market.calls).toBe(1);
+  });
+
+  it("pendant la pause, une lecture réussie par l'API est reprise par l'instantané de reprise sans requête de plus", async () => {
     const { market, reader } = await setup();
     const api = reader();
-    const worker = new PositionsReader({
-      db: h.db, market: market.port, logger: h.logger, now: () => clock, random: () => 0.5,
-      sleep: async (ms) => {
-        sleeps.push(ms);
-        clock += ms;
-        await api.read(WALLET, READ_POLICIES.display); // Instinct ou Telegram lit pendant l'attente du worker
-      }
-    });
+    const worker = reader();
     market.script = [err429()]; // puis succès
-    const read = await worker.read(WALLET, READ_POLICIES.snapshot);
-    expect(market.calls).toBe(2); // 429 (worker) + succès (API) ; aucune requête de reprise du worker
-    expect(read).toMatchObject({ origin: "cache", stale: false, age_seconds: 0 });
+    await expect(worker.read(WALLET, READ_POLICIES.snapshot)).rejects.toBeInstanceOf(UpstreamUnavailableError);
+    clock += 12_000; // fin de la pause commune
+    expect(await api.read(WALLET, READ_POLICIES.display)).toMatchObject({ origin: "live" }); // Instinct ou Telegram
+    clock += 2_000;
+    expect(await worker.read(WALLET, READ_POLICIES.snapshot)).toMatchObject({ origin: "cache", stale: false, age_seconds: 2 });
+    expect(market.calls).toBe(2);
+  });
+
+  it("journal : une ligne par requête réelle (usage, processus, résultat, en-têtes de diagnostic), aucune pour un cache ou une pause", async () => {
+    const { market, reader } = await setup();
+    const r = new PositionsReader({ db: h.db, market: market.port, logger: h.logger, component: "worker", ...fixedClock() });
+    await r.read(WALLET, READ_POLICIES.snapshot);
+    await r.read(WALLET, READ_POLICIES.display); // cache
+    clock += 60_000;
+    const e = err429();
+    e.diagnostic = { http_status: 429, "cf-ray": "abc123-HEL", "x-cache": "Error from cloudfront", body_bytes: 0 };
+    market.script = [e];
+    await r.read(WALLET, READ_POLICIES.display); // repli périmé
+    await reader().read(WALLET, READ_POLICIES.display); // pause : aucune requête
+    const rows = (await h.db.query("SELECT purpose, component, outcome, http_status, positions_count, diagnostic FROM positions_read_attempts ORDER BY id")).rows;
+    expect(rows).toEqual([
+      { purpose: "snapshot", component: "worker", outcome: "ok", http_status: 200, positions_count: 1, diagnostic: null },
+      { purpose: "display", component: "worker", outcome: "rate_limited", http_status: 429, positions_count: null, diagnostic: { http_status: 429, "cf-ray": "abc123-HEL", "x-cache": "Error from cloudfront", body_bytes: 0 } }
+    ]);
   });
 
   it("échec non passager (réponse inattendue) : aucun réessai, aucune pause, santé en erreur", async () => {

@@ -360,6 +360,7 @@ paths:
                       cache_max_age_seconds: { type: integer }
                       last_error: { oneOf: [{ $ref: "#/components/schemas/UpstreamCause" }, { type: "null" }], description: "Cause de l'indisponibilité quand stale = true" }
                       backoff_until: { type: [string, "null"], format: date-time, description: "Aucune lecture Polymarket avant cette heure (pause partagée)" }
+                  decision: { $ref: "#/components/schemas/DecisionUsability" }
                   view: { type: [string, "null"], enum: [ouvertes, resolues, a_reclamer, toutes, null] }
                   held_total: { type: integer, description: "Positions détenues (toutes vues), live" }
                   counts: { type: object, additionalProperties: { type: integer }, description: "Nombre de positions par catégorie" }
@@ -1485,8 +1486,49 @@ components:
               status: { type: string }
               details: {}
               updated_at: { $ref: "#/components/schemas/Timestamp" }
+        positions_data: { $ref: "#/components/schemas/PositionsData" }
         as_of: { $ref: "#/components/schemas/Timestamp" }
         request_id: { $ref: "#/components/schemas/RequestId" }
+    PositionsData:
+      type: object
+      description: >-
+        État RÉEL des positions Polymarket du compte et usages autorisés par opération (lecture informative, décision de
+        portefeuille, achat, vente, suivi). Les états des composants restent exposés tels quels dans components ; seules
+        les notifications humaines sont regroupées en incident.
+      required: [state, usage]
+      properties:
+        state: { type: string, enum: [fraiche, perimee, indisponible, non_configure], description: "fraiche : lecture complète de moins de 360 s sans échec en cours ; perimee : lecture de moins de 15 min ; indisponible : aucune lecture utilisable" }
+        last_read_at: { type: [string, "null"], format: date-time }
+        age_seconds: { type: [integer, "null"] }
+        complete: { type: [boolean, "null"] }
+        consecutive_failures: { type: integer }
+        last_error: { oneOf: [{ $ref: "#/components/schemas/UpstreamCause" }, { type: "null" }] }
+        backoff_until: { type: [string, "null"], format: date-time }
+        dtrader_fills_since_read: { type: integer }
+        last_snapshot_at: { type: [string, "null"], format: date-time }
+        snapshot_age_seconds: { type: [integer, "null"] }
+        snapshot_complete: { type: [boolean, "null"] }
+        incident:
+          type: [object, "null"]
+          properties:
+            family: { type: string }
+            opened_at: { type: string, format: date-time }
+            degraded_since: { type: [string, "null"], format: date-time }
+            last_degraded_at: { type: string, format: date-time }
+            episodes: { type: integer }
+            alerted: { type: boolean }
+            recovery_confirmation: { type: [string, "null"] }
+        usage:
+          type: object
+          description: "Règle et autorisation par opération ; decision_portefeuille.autorisee = false => SUSPENDRE les décisions qui dépendent des positions."
+          additionalProperties: true
+    DecisionUsability:
+      type: object
+      required: [usable, max_age_seconds, reasons]
+      properties:
+        usable: { type: boolean, description: "false => suspendre les décisions de portefeuille fondées sur ces positions" }
+        max_age_seconds: { type: integer }
+        reasons: { type: array, items: { type: string } }
     LiveGate:
       type: object
       properties:

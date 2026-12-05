@@ -9,13 +9,15 @@ import { createPrincipal, findPrincipalByName } from "../security/principals.js"
 import type { Principal } from "../security/principals.js";
 import type { Actor } from "../services/order-service.js";
 import type { PositionView } from "../services/positions.js";
+import { readsReport, supportDossier } from "../services/observation.js";
 import { readStateSummary } from "../services/positions-reader.js";
 import { POSITION_VIEWS } from "../services/positions.js";
 
 /**
  * Administration locale par SSH (aucun token admin à créer, stocker ou coller) : mêmes services et mêmes
  * contrôles que l'API /v1/admin, avec un principal interne « cli-admin » sans token HTTP.
- *   status | live-gate | diag | lectures | positions [vue] | policy [show | autonome --confirm APPLIQUER-POLITIQUE-AUTONOME]
+ *   status | live-gate | diag | positions [vue] | policy [show | autonome --confirm APPLIQUER-POLITIQUE-AUTONOME]
+ *   Observation (base seule, aucune requête externe) : lectures | bilan [heures=24] | rapports [heures=24] | dossier-support [heures=24]
  *   risk-get | risk-set [commentaire] (JSON v2 sur l'entrée standard)
  *   mode <read_only|paper|live> [--confirm ACTIVER-LIVE] | pause [raison] | resume | resolve-unknown <order_uuid>
  * Exemple : dtr docker compose exec -T api node dist/cli/admin.js risk-set "limites initiales" < risk.json
@@ -24,6 +26,22 @@ async function cliPrincipal(db: Parameters<typeof findPrincipalByName>[0]): Prom
   const existing = await findPrincipalByName(db, "cli-admin");
   if (existing) return existing;
   return (await createPrincipal(db, { name: "cli-admin", kind: "operator", scopes: ["read", "cancel", "admin"], withToken: false })).principal;
+}
+
+type ReportData = Awaited<ReturnType<typeof readsReport>>;
+
+/** Rapport horaire en une ligne : requêtes, refus, cycles, interruptions, âge maximal, disponibilité, notifications. */
+function compactReport(start: Date, d: ReportData): string {
+  const notif = d.notifications.reduce((a, n) => a + n.n, 0);
+  return [
+    start.toISOString().slice(0, 13) + "h UTC",
+    `requêtes ${d.requetes.total} (ok ${d.requetes.reussies}, 429 ${d.requetes.refusees_429}, autres ${d.requetes.autres_echecs})`,
+    `instantanés ${d.instantanes.ecrits}/${d.instantanes.attendus}`,
+    `interruptions ${d.instantanes.interruptions} (max ${d.instantanes.plus_longue_interruption_s} s)`,
+    `âge max ${d.instantanes.age_max_donnees_s} s`,
+    `dispo ${d.disponibilite.pourcentage} %`,
+    `notifications ${notif}`
+  ].join(" | ");
 }
 
 /** État partagé des lectures de positions, sans l'adresse complète du wallet ni la liste des positions. */
@@ -62,10 +80,27 @@ async function lectures(db: Db) {
 }
 
 const [cmd, ...rest] = process.argv.slice(2);
-if (cmd === "lectures") {
-  const db = createPool(loadConfig().DATABASE_URL, 1);
+/** Commandes d'observation sur la base SEULE (aucun client Polymarket, aucun signer, aucune requête externe). */
+const DB_ONLY = new Set(["lectures", "bilan", "rapports", "dossier-support"]);
+if (cmd && DB_ONLY.has(cmd)) {
+  const cfg = loadConfig();
+  const db = createPool(cfg.DATABASE_URL, 1);
   try {
-    process.stdout.write(`${JSON.stringify(await lectures(db), null, 2)}\n`);
+    const hours = Math.min(Math.max(Number(rest[0] ?? 24) || 24, 1), 24 * 30);
+    const to = new Date();
+    const from = new Date(to.getTime() - hours * 3_600_000);
+    if (cmd === "lectures") process.stdout.write(`${JSON.stringify(await lectures(db), null, 2)}\n`);
+    else if (cmd === "bilan") process.stdout.write(`${JSON.stringify(await readsReport(db, from, to), null, 2)}\n`);
+    else if (cmd === "dossier-support") process.stdout.write(`${await supportDossier(db, from, to, cfg.POLYMARKET_WALLET_ADDRESS ?? null)}\n`);
+    else {
+      // Rapports horaires enregistrés par le worker : une ligne compacte par heure (la plus récente en dernier).
+      const { rows } = await db.query<{ period_start: Date; data: ReportData }>(
+        "SELECT period_start, data FROM observation_reports WHERE kind = 'positions_reads' ORDER BY period_start DESC LIMIT $1",
+        [Math.min(hours, 24 * 30)]
+      );
+      for (const r of rows.reverse()) process.stdout.write(`${compactReport(r.period_start, r.data)}\n`);
+      if (rows.length === 0) process.stdout.write("Aucun rapport horaire enregistré pour l'instant (le worker en écrit un par heure).\n");
+    }
   } finally {
     await db.end();
   }

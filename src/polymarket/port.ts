@@ -64,15 +64,22 @@ export type UpstreamErrorInfo = {
   sdk_error: string | null;
 };
 
+/** En-têtes de diagnostic d'une réponse amont en échec (liste blanche, jamais d'en-tête d'authentification). */
+export type UpstreamDiagnostic = Partial<Record<(typeof DIAGNOSTIC_HEADERS)[number], string>> & { http_status?: number; body_bytes?: number };
+export const DIAGNOSTIC_HEADERS = ["cf-ray", "cf-cache-status", "x-cache", "x-amz-cf-id", "x-amz-cf-pop", "x-trace-id", "via", "server", "date", "retry-after", "content-type"] as const;
+
 export class UpstreamUnavailableError extends Error {
   readonly upstream: UpstreamErrorInfo | null;
   /** Lecture concernée (ex. « positions », « balance »), pour le diagnostic. */
   readonly operation: string | null;
-  constructor(message: string, options?: { cause?: unknown; upstream?: UpstreamErrorInfo; operation?: string }) {
+  /** En-têtes de diagnostic de la réponse en échec (cf-ray, x-cache…), pour un dossier au support. */
+  diagnostic: UpstreamDiagnostic | null;
+  constructor(message: string, options?: { cause?: unknown; upstream?: UpstreamErrorInfo; operation?: string; diagnostic?: UpstreamDiagnostic | null }) {
     super(message, options);
     this.name = "UpstreamUnavailableError";
     this.upstream = options?.upstream ?? null;
     this.operation = options?.operation ?? null;
+    this.diagnostic = options?.diagnostic ?? null;
   }
 }
 

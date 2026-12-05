@@ -54,6 +54,6 @@ export async function bootstrap(component: string): Promise<Runtime> {
     logger.info("aucun signer Polymarket configuré : lecture publique uniquement");
     await setHealth(db, "polymarket_signer", "disabled", { reason: "wallet ou fichier de clé non configuré" });
   }
-  const services = buildServices({ db, config, logger, marketData, trading });
+  const services = buildServices({ db, config, logger, marketData, trading, component });
   return { config, logger, db, services, marketData, trading };
 }

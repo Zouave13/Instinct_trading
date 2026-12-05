@@ -172,6 +172,42 @@ Correctif (reprise bornée et coordonnée, dans le même cycle) :
 - refus persistant : échec du cycle après 3 requêtes espacées (environ 35 s), santé en erreur, alerte au-delà du délai de grâce, inchangé ; le cycle suivant respecte la pause exponentielle ;
 - objectif : ni zéro 429, ni alerte supprimée. Une limitation brève (moins de 60 s) se rétablit sans alerte ; une limitation durable alerte comme avant. Chaque 429 reste journalisé et compté (`rate_limited_total`).
 
+## Résolution d'ensemble des lectures de positions (2026-12-05)
+
+### Faits mesurés (données transmises par l'utilisateur, 087ae24 puis 861fb96)
+- Entre 17:08:51 et 18:01:08 UTC : 15 requêtes, 10 réussies, 5 refusées (toutes en HTTP 429), soit 67 % de réussite par requête.
+- Sur 12 cycles d'instantané, 10 ont réussi (83 %). Deux interruptions : 17:23:28 → 17:33:28 (600 s, âge maximal 10 min) et à partir de 17:55:32 (cycle de 18:00 refusé 3 fois en 36 s, âge de 336 s au dernier relevé).
+- Charge réelle : une requête par 5 min en régime normal (aucune lecture API ou Telegram : `served_cache_total` = 0) ; au plus 3 requêtes en 36 s pendant un refus.
+- Notifications : chaque épisode produisait 2 alertes et 2 rétablissements (un par composant, délai de grâce 60 s).
+- Les 429 de la Data API arrivent sans `Retry-After`, avec un corps vide et `x-cache: Error from cloudfront` (constaté sur le serveur avec `positions-probe` et depuis le bac à sable, deux IP différentes).
+
+### Contrat officiel (docs.polymarket.com, lu le 2026-12-05)
+- `/v2/positions` : 200 requêtes / 10 s par IP (Cloudflare) ; Data API v2 : 800 / 10 s au total.
+- Selon la page « Rate limits », un dépassement est mis en file d'attente plutôt que rejeté. Selon la documentation v2, une forte charge renvoie un 429 avec un corps JSON (`error`, `code`, `retryable`, `trace_id`), un en-tête `Retry-After` et `x-trace-id`.
+- Pagination par curseur uniquement ; `limit` de 0 à 1000 ; statut par défaut OPEN ; v1 `/positions` retirée le 2 novembre 2026 (DTrader utilise v2 via le SDK).
+- Aucun canal de support documenté.
+
+### Analyse
+- Paramètres : conformes (v2, `user`, `limit=500` ≤ 1000, une page pour 23 positions, curseur géré par le SDK).
+- Cadence et coordination : environ 12 requêtes par heure contre 200 autorisées par 10 s, aucune rafale, une seule lecture à la fois. Aucune anomalie trouvée côté DTrader.
+- Les 429 reçus ne correspondent pas au 429 documenté (pas de `Retry-After` ni de corps JSON) : ils proviennent de la couche CloudFront.
+- **Conclusion** : limitation externe persistante, sans lien avec notre charge. Hypothèses non prouvées : protection de capacité côté Polymarket, ou limite par client plus stricte que celle documentée. Brouillon de dossier : `admin.js dossier-support 24` (à relire, jamais envoyé automatiquement).
+- **Défauts DTrader corrigés** : notifications non regroupées (2 alertes et 2 rétablissements par épisode) ; reprise limitée à un nombre fixe d'essais par cycle au lieu de suivre la fin de la pause commune ; mesures incomplètes (pas de journal par requête ni d'en-têtes de diagnostic).
+
+### Correctif intégré
+- **Une seule règle de reprise** : la prochaine requête part à la fin de la pause commune. Pause de 7,5 s à 5 min, exponentielle avec jitter, jamais avant le `Retry-After`. Une requête au plus par lecture ; aucun réessai du SDK. Le worker planifie la reprise de l'instantané à la fin de la pause, avant le cycle suivant. En refus durable, la cadence ne dépasse pas une requête par 5 min, comme en régime normal.
+- **Journal par requête** (`positions_read_attempts`, conservé 30 jours) : usage, processus, résultat, durée, en-têtes `cf-ray`, `x-cache`, `x-amz-cf-pop`, `x-amz-cf-id`, `x-trace-id`, `retry-after` (liste blanche).
+- **Incident regroupé** (`incidents`), pour `polymarket_positions` et `live_snapshot` :
+  - alerte après 3 min d'échec continu ;
+  - rappel au plus toutes les 30 min ;
+  - un seul rétablissement confirmé, après 15 min sans échec et un instantané réussi ;
+  - aucun rétablissement sans alerte préalable ;
+  - récidives regroupées et déduplication persistante, y compris après un redémarrage ; reprise des alertes déjà envoyées par l'ancien mécanisme.
+
+  Les autres composants (ordres, verrou, règlements, signer…) gardent leurs alertes distinctes. Les états réels restent exposés par l'API.
+- **Fraîcheur par opération** : `positions_data` dans `GET /v1/status` (état, âge, échec, incident, règle par opération), `decision` dans `GET /v1/positions`, ligne dédiée dans `/status` sur Telegram (voir `docs/instinct.md`).
+- **Mesure automatique** : rapport horaire calculé par le worker depuis la base (`observation_reports`), avec rattrapage des 24 h passées au démarrage. Commandes `admin.js rapports`, `bilan` et `dossier-support`, sur la base seule, sans requête Polymarket.
+
 ## Mise à jour au réveil (NON exécutée en production)
 
 Le `deploy.sh` en production (cfbb359) est l'ancienne version : on récupère d'abord le commit, pour que la **nouvelle** version du script s'exécute dès le départ. La sauvegarde est configurée avant la migration 0003 (ajout d'une colonne avec valeur par défaut, compatible avec l'ancien code en cas de retour arrière).

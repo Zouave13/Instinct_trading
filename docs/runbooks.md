@@ -163,6 +163,16 @@ UPDATE event_outbox SET status = 'pending', attempts = 0, next_attempt_at = now(
 3. `/pause` si l'indisponibilité dure, pour éviter des décisions d'Instinct sur des données anciennes.
 4. Rien à relancer à la main : les tâches reprennent seules. Leur rétablissement est signalé sur Telegram.
 
+### 9 bis. Lectures de positions refusées (HTTP 429 de la Data API)
+
+- **Notifications** : un seul incident « positions Polymarket » regroupe `polymarket_positions` et `live_snapshot`. L'alerte part après 3 min d'échec continu, un rappel au plus toutes les 30 min, et un seul « Rétabli (confirmé) » après 15 min sans échec. Aucun rétablissement n'est envoyé sans alerte préalable. Les états réels restent dans `GET /v1/status` (`components`, `positions_data`).
+- **Comportement** : une seule règle de reprise. La prochaine requête part à la fin de la pause commune (7,5 s à 5 min, exponentielle, jamais avant un `Retry-After`). Une requête au plus par lecture, jamais pendant la pause, et un seul niveau de réessai (aucun réessai du SDK).
+- **Observation**, sur la base seule, sans aucune requête Polymarket :
+  - `docker compose exec -T api node dist/cli/admin.js rapports 24` : rapports horaires enregistrés par le worker ;
+  - `docker compose exec -T api node dist/cli/admin.js bilan 24` : bilan détaillé sur une fenêtre au choix ;
+  - `docker compose exec -T api node dist/cli/admin.js dossier-support 24` : brouillon pour le support Polymarket, **à relire, jamais envoyé automatiquement**.
+- **Actions** : aucune relance manuelle, aucun changement d'IP, de compte ou de proxy. Si l'incident dure, Instinct suspend les décisions qui dépendent des positions (`decision.usable = false`).
+
 ## 10. Worker arrêté (`/health/worker` en 503)
 
 Sans worker, il n'y a plus de réconciliation, d'envoi Telegram, de callbacks, d'alertes de prix ni de rapport. L'API continue d'accepter les ordres paper, mais leur suivi est suspendu.

@@ -59,6 +59,10 @@ const MAX_STACK_LINES = 8;
 const MAX_AGGREGATED = 3;
 const PRIMITIVE_FIELDS = ["code", "errno", "syscall", "status", "retryable", "retryAfter", "operation", "rule"] as const;
 const UPSTREAM_FIELDS = ["kind", "http_status", "retry_after_seconds", "sdk_error"] as const;
+/** En-têtes de diagnostic amont autorisés dans les journaux (aucun en-tête d'authentification ni cookie). */
+const DIAGNOSTIC_KEYS = new Set([
+  "cf-ray", "cf-cache-status", "x-cache", "x-amz-cf-id", "x-amz-cf-pop", "x-trace-id", "via", "server", "date", "retry-after", "content-type", "http_status", "body_bytes"
+]);
 
 function safePrimitive(v: unknown): string | number | boolean | null | undefined {
   if (typeof v === "string") return redactString(v).slice(0, 200);
@@ -86,6 +90,15 @@ export function sanitizeError(e: Error, depth = 0): Record<string, unknown> {
   }
   const upstream = pickUpstream(any.upstream);
   if (upstream) out.upstream = upstream;
+  if (any.diagnostic && typeof any.diagnostic === "object") {
+    const d: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(any.diagnostic as Record<string, unknown>)) {
+      if (!DIAGNOSTIC_KEYS.has(k)) continue;
+      const p = safePrimitive(v);
+      if (p !== undefined) d[k] = p;
+    }
+    if (Object.keys(d).length) out.diagnostic = d;
+  }
   // Erreur DTrader : seuls les détails diagnostiques sont gardés (jamais un ordre ou un corps complet).
   if (any.details && typeof any.details === "object") {
     const d = any.details as Record<string, unknown>;

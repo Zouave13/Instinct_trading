@@ -7,6 +7,7 @@ import { UpstreamUnavailableError } from "../polymarket/port.js";
 import type { OpenOrdersView } from "../polymarket/port.js";
 import { externalBuyCommitment, externalOpenOrders, ledgerPositions, paperCash, presentOrder } from "./ledger.js";
 import type { OrderRow } from "./ledger.js";
+import { decisionUsability } from "./positions-freshness.js";
 import type { PositionsRead, PositionsReader } from "./positions-reader.js";
 import { READ_POLICIES } from "./positions-reader.js";
 import type { PositionView } from "./positions.js";
@@ -266,6 +267,9 @@ export class AccountService {
       throw err;
     }
     const listing = read.listing;
+    const fillsSince = Number(
+      (await this.db.query<{ n: string }>("SELECT COUNT(*) AS n FROM fills WHERE account_id = $1 AND matched_at > $2", [acc.id, read.fetched_at])).rows[0]!.n
+    );
     // Enrichissement borné des identifiants manquants (market_id) depuis Gamma ; un échec n'empêche pas la lecture.
     const enrichment = await enrichPositionMeta(this.db, this.market, listing.positions, this.conditionCache);
     const meta = await loadAssetMeta(this.db, listing.positions.map((p) => p.asset_id), listing.positions.flatMap((p) => (p.condition_id ? [p.condition_id] : [])));
@@ -314,6 +318,8 @@ export class AccountService {
         last_error: read.last_error,
         backoff_until: read.backoff_until
       },
+      // Décision de portefeuille fondée sur ces positions : à SUSPENDRE si usable = false (raisons explicites).
+      decision: decisionUsability({ ageSeconds: read.age_seconds, complete: read.complete, stale: read.stale, fillsSince }),
       note: "Le Data API peut avoir quelques secondes de retard sur le CLOB. size/shares = parts détenues ; invested_usd = dollars investis (frais compris).",
       view,
       held_total: all.length,

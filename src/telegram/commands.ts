@@ -49,6 +49,24 @@ type PositionsReply = {
   };
 };
 
+type PositionsData = {
+  state: string; age_seconds?: number | null; last_read_at?: string | null; consecutive_failures?: number;
+  last_error?: { kind?: string; http_status?: number | null } | null;
+  incident?: { opened_at: string; episodes: number; alerted: boolean; degraded_since: string | null } | null;
+  usage?: { decision_portefeuille?: { autorisee: boolean; raisons: string[] } };
+};
+
+/** /status : état réel des positions Polymarket et ce qu'il autorise (jamais masqué par le regroupement des alertes). */
+function positionsLine(p: PositionsData | undefined): string {
+  if (!p || p.state === "non_configure") return "Positions Polymarket : wallet non configuré";
+  const age = p.age_seconds === null || p.age_seconds === undefined ? "aucune lecture" : `lues il y a ${p.age_seconds < 120 ? `${p.age_seconds} s` : `${Math.round(p.age_seconds / 60)} min`}`;
+  const err = p.consecutive_failures && p.last_error?.kind ? ` ; ${p.consecutive_failures} échec(s) en cours (${p.last_error.kind}${p.last_error.http_status ? ` HTTP ${p.last_error.http_status}` : ""})` : "";
+  const inc = p.incident ? `\nIncident ouvert depuis ${p.incident.opened_at.slice(11, 19)} UTC (${p.incident.episodes} épisode(s)${p.incident.alerted ? ", alerte envoyée" : ""})` : "";
+  const dec = p.usage?.decision_portefeuille;
+  const decision = dec ? `\nDécisions dépendant des positions : ${dec.autorisee ? "possibles" : `À SUSPENDRE (${dec.raisons.join(" ; ")})`}` : "";
+  return `Positions Polymarket : ${p.state.toUpperCase()}, ${age}${err}${inc}${decision}`;
+}
+
 /** Fraîcheur de la lecture Polymarket des positions : âge toujours affiché, lecture périmée signalée en tête. */
 function readFreshness(read: PositionsReply["read"]): string | null {
   if (!read) return null;
@@ -196,6 +214,7 @@ export class TelegramCommands {
           `Wallet : ${(st.polymarket as { wallet_address: string | null }).wallet_address ?? "non configuré"} | signer : ${st.trading_configured ? `${st.signer_kind} (${(st.polymarket as { wallet_type: string | null }).wallet_type ?? "?"})` : "non configuré"}`,
           `Soumission live : ${(st.live_submission as { enabled: boolean }).enabled ? "ACTIVE" : "bloquée"}${(st.live_submission as { blocking_reasons: string[] }).blocking_reasons.length ? `\n- ${(st.live_submission as { blocking_reasons: string[] }).blocking_reasons.slice(0, 8).join("\n- ")}` : ""}`,
           `Ordres incertains : ${st.unknown_orders}`,
+          positionsLine(st.positions_data as PositionsData | undefined),
           `Composants :\n${comps || "- (aucun heartbeat)"}`
         ].join("\n");
       }

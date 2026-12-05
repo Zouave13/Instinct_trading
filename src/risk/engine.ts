@@ -74,6 +74,17 @@ function groupsFor(config: RiskConfig, marketId: string, eventId: string | null)
   return config.correlated_groups.filter((g) => g.market_ids.includes(marketId) || (eventId !== null && g.event_ids.includes(eventId)));
 }
 
+/** Une limite d'exposition est active : l'achat dépend alors d'un instantané des positions récent et complet. */
+export function isExposureLimitActive(config: RiskConfig): boolean {
+  const L = config.limits;
+  return (
+    L.max_market_exposure !== DISABLED ||
+    L.max_event_exposure !== DISABLED ||
+    L.max_total_exposure !== DISABLED ||
+    config.correlated_groups.some((g) => (g.max_exposure ?? L.max_group_exposure) !== DISABLED)
+  );
+}
+
 export function evaluateRisk(i: RiskInput): RiskResult {
   const { config } = i;
   const L = config.limits;
@@ -146,11 +157,7 @@ export function evaluateRisk(i: RiskInput): RiskResult {
   // Les limites d'exposition s'appuient sur les positions détenues : si l'une est active, leur instantané doit être
   // récent ET complet (compte réel), sinon la limite est invérifiable et l'achat est refusé (jamais une exposition
   // sous-estimée). Plafonds désactivés : l'achat ne dépend pas des positions (cash réel relu à la soumission).
-  const exposureLimitActive =
-    L.max_market_exposure !== DISABLED ||
-    L.max_event_exposure !== DISABLED ||
-    L.max_total_exposure !== DISABLED ||
-    config.correlated_groups.some((g) => (g.max_exposure ?? L.max_group_exposure) !== DISABLED);
+  const exposureLimitActive = isExposureLimitActive(config);
   const snap = i.exposure.positionsSnapshot;
   if (exposureLimitActive && snap) {
     const ageSeconds = snap.asOf ? ((i.nowMs ?? Date.now()) - Date.parse(snap.asOf)) / 1000 : null;
