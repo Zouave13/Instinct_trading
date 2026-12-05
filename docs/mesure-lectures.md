@@ -54,41 +54,45 @@ Ce qui reste externe :
 
 ## 4. Mesure en lecture seule (serveur, aucune requête Polymarket)
 
-Fenêtres de l'expérience du 2026-12-05, en UTC (Paris = UTC+1) :
-- **A** 12:50–13:50 : doublon de tâche, avec `/positions` ;
-- **B** 13:50–14:50 : sans doublon, sans `/positions` ;
-- **C** 14:50–15:50 : après.
+Fenêtres, définies par le comportement réellement observé (UTC ; Paris = UTC+1) :
+- **A** : du début de la fenêtre de référence jusqu'au début réel de la réduction, **13:50:56 UTC** (14:50:56 Paris). Instinct avait alors une tâche de suivi en double et `/positions` dans son polling. Le début de A est à choisir : le plus tardif entre le déploiement de c8ea8a2 et le début du polling d'Instinct (valeur `a` ci-dessous).
+- **B** : de 13:50:56 UTC jusqu'à maintenant. Plus de doublon, et `/positions` réservé aux décisions, aux exécutions et aux consultations réelles. Le polling de `/positions` n'a pas repris : il n'y a donc pas de troisième fenêtre.
 
-Requêtes Data API, instantanés, 429 et référence des 24 h précédentes :
+Requêtes Data API, instantanés, 429 et série horaire :
 
 ```bash
 cd /opt/dtrader/Instinct_trading/deploy && sudo docker compose exec -T postgres psql -U dtrader -d dtrader -v ON_ERROR_STOP=1 -f - <<'SQL'
 SET default_transaction_read_only = on;
-\set a '2026-12-05 12:50:00+00'
-\set b '2026-12-05 13:50:00+00'
-\set c '2026-12-05 14:50:00+00'
-\set d '2026-12-05 15:50:00+00'
-\echo '1. Requêtes Data API réellement envoyées, par fenêtre'
-SELECT CASE WHEN at < :'b'::timestamptz THEN 'A' WHEN at < :'c'::timestamptz THEN 'B' ELSE 'C' END AS fen,
-       COUNT(*) AS requetes, COUNT(*) FILTER (WHERE component = 'api') AS api, COUNT(*) FILTER (WHERE component = 'worker') AS worker,
-       COUNT(*) FILTER (WHERE outcome = 'ok') AS ok, COUNT(*) FILTER (WHERE outcome = 'rate_limited') AS r429,
-       COUNT(*) FILTER (WHERE outcome NOT IN ('ok', 'rate_limited')) AS autres_echecs, ROUND(AVG(duration_ms)) AS ms_moy, MAX(duration_ms) AS ms_max
-  FROM positions_read_attempts WHERE at >= :'a'::timestamptz AND at < :'d'::timestamptz GROUP BY 1 ORDER BY 1;
+\set a '2026-12-05 08:00:00+00'
+\set b '2026-12-05 13:50:56+00'
+\echo '1. Requêtes Data API par fenêtre (A avant la réduction, B depuis la réduction jusqu à maintenant), taux horaires'
+SELECT w.fen, w.debut, w.fin, ROUND(EXTRACT(EPOCH FROM w.fin - w.debut) / 3600, 2) AS heures, c.requetes, c.api, c.worker, c.ok, c.r429, c.autres_echecs,
+       ROUND(c.requetes / (EXTRACT(EPOCH FROM w.fin - w.debut) / 3600), 1) AS requetes_par_h,
+       ROUND(c.api / (EXTRACT(EPOCH FROM w.fin - w.debut) / 3600), 1) AS api_par_h,
+       ROUND(c.r429 / (EXTRACT(EPOCH FROM w.fin - w.debut) / 3600), 2) AS r429_par_h
+  FROM (SELECT 'A' AS fen, :'a'::timestamptz AS debut, :'b'::timestamptz AS fin UNION ALL SELECT 'B', :'b'::timestamptz, now()) w
+  CROSS JOIN LATERAL (
+    SELECT COUNT(*) AS requetes, COUNT(*) FILTER (WHERE component = 'api') AS api, COUNT(*) FILTER (WHERE component = 'worker') AS worker,
+           COUNT(*) FILTER (WHERE outcome = 'ok') AS ok, COUNT(*) FILTER (WHERE outcome = 'rate_limited') AS r429,
+           COUNT(*) FILTER (WHERE outcome NOT IN ('ok', 'rate_limited')) AS autres_echecs
+      FROM positions_read_attempts WHERE at >= w.debut AND at < w.fin) c
+ ORDER BY w.fen;
 \echo '2. Détail par processus, usage et résultat'
-SELECT CASE WHEN at < :'b'::timestamptz THEN 'A' WHEN at < :'c'::timestamptz THEN 'B' ELSE 'C' END AS fen, component, purpose, outcome, COUNT(*) AS n
-  FROM positions_read_attempts WHERE at >= :'a'::timestamptz AND at < :'d'::timestamptz GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4;
+SELECT CASE WHEN at < :'b'::timestamptz THEN 'A' ELSE 'B' END AS fen, component, purpose, outcome, COUNT(*) AS n
+  FROM positions_read_attempts WHERE at >= :'a'::timestamptz GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4;
 \echo '3. Instantanés, interruptions (écart > 330 s), âge maximal des données'
-SELECT CASE WHEN as_of < :'b'::timestamptz THEN 'A' WHEN as_of < :'c'::timestamptz THEN 'B' ELSE 'C' END AS fen, COUNT(*) AS instantanes,
+SELECT CASE WHEN as_of < :'b'::timestamptz THEN 'A' ELSE 'B' END AS fen, COUNT(*) AS instantanes,
        COUNT(*) FILTER (WHERE gap > 330) AS interruptions, MAX(gap) AS ecart_max_s
   FROM (SELECT as_of, EXTRACT(EPOCH FROM as_of - LAG(as_of) OVER (ORDER BY as_of))::int AS gap FROM portfolio_snapshots WHERE account_id LIKE 'live:%') s
- WHERE as_of >= :'a'::timestamptz AND as_of < :'d'::timestamptz GROUP BY 1 ORDER BY 1;
-\echo '4. Chaque 429 et nos requêtes Data API des 60 s précédentes'
-SELECT r.at, r.component, r.purpose, r.diagnostic->>'cf-ray' AS cf_ray,
+ WHERE as_of >= :'a'::timestamptz GROUP BY 1 ORDER BY 1;
+\echo '4. Chaque 429 et nos requêtes Data API des 60 s précédentes (association, pas causalité)'
+SELECT r.at, CASE WHEN r.at < :'b'::timestamptz THEN 'A' ELSE 'B' END AS fen, r.component, r.purpose, r.diagnostic->>'cf-ray' AS cf_ray,
        (SELECT COUNT(*) FROM positions_read_attempts x WHERE x.at >= r.at - interval '60 seconds' AND x.at < r.at) AS requetes_60s_avant
-  FROM positions_read_attempts r WHERE r.at >= :'a'::timestamptz AND r.at < :'d'::timestamptz AND r.outcome = 'rate_limited' ORDER BY r.at;
-\echo '5. Référence : requêtes et 429 par heure, 24 h avant A'
-SELECT date_trunc('hour', at) AS heure, COUNT(*) AS requetes, COUNT(*) FILTER (WHERE outcome = 'rate_limited') AS r429
-  FROM positions_read_attempts WHERE at >= :'a'::timestamptz - interval '24 hours' AND at < :'a'::timestamptz GROUP BY 1 ORDER BY 1;
+  FROM positions_read_attempts r WHERE r.at >= :'a'::timestamptz AND r.outcome = 'rate_limited' ORDER BY r.at;
+\echo '5. Série horaire (variabilité de référence)'
+SELECT date_trunc('hour', at) AS heure, COUNT(*) AS requetes, COUNT(*) FILTER (WHERE component = 'api') AS api,
+       COUNT(*) FILTER (WHERE outcome = 'rate_limited') AS r429
+  FROM positions_read_attempts WHERE at >= :'a'::timestamptz GROUP BY 1 ORDER BY 1;
 SQL
 ```
 
@@ -98,7 +102,7 @@ démarrage du conteneur ; la première ligne affichée indique depuis quand :
 ```bash
 cd /opt/dtrader/Instinct_trading/deploy && sudo docker compose logs --no-log-prefix api 2>/dev/null | python3 -c '
 import sys, json, collections
-A, B, C, D = "2026-12-05T12:50", "2026-12-05T13:50", "2026-12-05T14:50", "2026-12-05T15:50"
+A, B = "2026-12-05T08:00", "2026-12-05T13:50:56"
 c = collections.Counter(); first = None
 for l in sys.stdin:
     try:
@@ -107,9 +111,9 @@ for l in sys.stdin:
         continue
     t = str(d.get("time", "")); first = first or t
     u = str((d.get("req") or {}).get("url", ""))
-    if d.get("msg") != "incoming request" or not u.startswith("/v1/") or not (A <= t < D):
+    if d.get("msg") != "incoming request" or not u.startswith("/v1/") or t < A:
         continue
-    c[("A" if t < B else "B" if t < C else "C", u.split("?")[0])] += 1
+    c[("A" if t < B else "B", u.split("?")[0])] += 1
 print("journal de l API disponible depuis :", first)
 for (f, u), n in sorted(c.items()):
     print(f, u, n)
@@ -118,17 +122,22 @@ for (f, u), n in sorted(c.items()):
 
 ## 5. Lecture des résultats et limites statistiques
 
-- **A → B** : deux changements simultanés (suppression du doublon, retrait de `/positions`). Une baisse des
-  requêtes ou des 429 ne peut pas être attribuée à l'un plutôt qu'à l'autre. Les colonnes `api` et `worker`
-  séparent cependant ce qui vient d'Instinct de ce qui vient du worker.
-- Trois questions à poser aux résultats :
-  - la colonne `api` de B est-elle à 0 ? Elle devrait l'être sans `/positions` (Telegram passe par le worker) ;
-  - la colonne `api` de A vaut-elle 12 ou 24 ? Cela indique l'écart réel entre les deux tâches dupliquées ;
-  - la requête 4 montre-t-elle des 429 précédés de plusieurs de nos requêtes en moins de 60 s ? C'est ce qui
-    trancherait un rôle de notre propre rafale.
-- **Significativité** : avec quelques 429 par heure, une heure par fenêtre ne permet pas de conclure. Exemple :
-  4 contre 1 donne p = 0,375 (test binomial conditionnel). Comparer plutôt B à la variabilité horaire des 24 h
-  précédentes (requête 5). Le test se calcule ainsi : `k1 e1 k2 e2` = 429 et requêtes (ou heures) de chaque fenêtre.
+- **A → B** : deux changements simultanés à 13:50:56 UTC (suppression du doublon, `/positions` réservé aux besoins
+  réels). Une baisse des requêtes ou des 429 ne peut pas être attribuée à l'un plutôt qu'à l'autre. Les colonnes
+  `api` et `worker` séparent cependant ce qui vient d'Instinct de ce qui vient du worker.
+- Comparer des **taux horaires** (`requetes_par_h`, `api_par_h`, `r429_par_h`), les fenêtres n'ayant pas la même
+  durée. Tant que B ne couvre que peu d'heures, la comparaison des 429 n'est pas concluante.
+- Questions à poser aux résultats :
+  - `api_par_h` de B est-il proche de 0, hors lectures de décision et d'exécution ? Telegram passe par le worker ;
+  - `api_par_h` de A vaut-il environ 12 ou environ 24 ? Cela indique l'écart réel entre les deux tâches dupliquées ;
+  - la requête 4 montre-t-elle des 429 précédés de plusieurs de nos requêtes en moins de 60 s ?
+- **Requête 4 : une association, pas une preuve.** Des 429 précédés de nos requêtes en moins de 60 s indiqueraient
+  une association ; leur absence ne l'exclurait pas (fenêtre de comptage inconnue côté Polymarket, trafic des autres
+  clients). Ces comptes ne suffisent ni à prouver ni à exclure une causalité.
+- **Significativité** : avec quelques 429 par heure, une différence entre deux fenêtres courtes est rarement
+  significative (exemple : 4 contre 1 sur une heure chacune donne p = 0,375, test binomial conditionnel). La série
+  horaire (requête 5) montre la variabilité normale. Le test se calcule ainsi, avec `k1 e1 k2 e2` = 429 et heures
+  (ou requêtes) de chaque fenêtre :
 
 ```bash
 python3 -c 'import sys, math; k1, e1, k2, e2 = map(float, sys.argv[1:5]); n = int(k1 + k2); p = e1 / (e1 + e2); f = [math.comb(n, i) * p**i * (1 - p)**(n - i) for i in range(n + 1)]; print("p =", round(min(1, sum(x for x in f if x <= f[int(k1)] * (1 + 1e-9))), 3))' 4 1 1 1
