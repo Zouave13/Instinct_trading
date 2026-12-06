@@ -7,6 +7,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
 import { DTraderError } from "../../src/domain/errors.js";
 import { classifyUpstreamError, restrictedSigner, SdkMarketData, SdkTrading, wrapRead } from "../../src/polymarket/sdk-adapter.js";
+import { settlementFrom } from "../../src/workers/reconciler.js";
 import { deriveProxyWallet } from "../../src/polymarket/wallet-derivation.js";
 import { capturingLogger } from "../helpers/harness.js";
 
@@ -203,5 +204,30 @@ describe("lecture des positions : un seul niveau de réessai (aucun réessai du 
     expect(logs.at(-1)).not.toContain("secretcookie");
     expect(urls).toHaveLength(1); // le SDK aurait sinon refait 2 essais rapprochés
     expect(new URL(urls[0]!).searchParams.get("limit")).toBe("500");
+  });
+});
+
+describe("règlement des trades lus par le SDK v2 (statuts TRADE_STATUS_*)", () => {
+  function rawTrade(id: string, status: string) {
+    return {
+      asset_id: "1234567890", bucket_index: 0, fee_rate_bps: "500", id, last_update: "1764800100", maker_address: PROXY, maker_orders: [],
+      market: CONDITION, match_time: "1764800000", outcome: "Yes", owner: TEST_CLOB_KEY_ID, price: "0.2", side: "BUY", size: "5", status,
+      taker_order_id: "0x" + "0c".repeat(32), trader_side: "TAKER", transaction_hash: "0x" + "ab".repeat(32)
+    };
+  }
+
+  it("le SDK transforme « CONFIRMED » en « TRADE_STATUS_CONFIRMED » ; DTrader en déduit bien le règlement (défaut de c8ea8a2 : toujours « matched »)", async () => {
+    const { logger } = capturingLogger();
+    const statuses = ["MATCHED", "MINED", "CONFIRMED", "RETRYING", "FAILED"];
+    const t = await SdkTrading.create({
+      keyFile: keyFile(OWNER_KEY), walletAddress: PROXY, signerKind: "owner_eoa", logger,
+      fetchImpl: offline([], (u) =>
+        u.pathname === "/data/trades" ? { body: { count: statuses.length, limit: 100, next_cursor: "LTE=", data: statuses.map((s, i) => rawTrade(`trade-${i}`, s)) } } : undefined
+      )
+    });
+    const trades = await t.listAccountTrades(null);
+    expect(trades.map((x) => x.status)).toEqual(["TRADE_STATUS_MATCHED", "TRADE_STATUS_MINED", "TRADE_STATUS_CONFIRMED", "TRADE_STATUS_RETRYING", "TRADE_STATUS_FAILED"]);
+    expect(trades.map((x) => settlementFrom(x.status))).toEqual(["matched", "mined", "confirmed", "retrying", "failed"]);
+    expect(trades[0]).toMatchObject({ price: "0.2", size: "5", fee_rate_bps: "500", trader_side: "TAKER", tx_hash: "0x" + "ab".repeat(32) });
   });
 });

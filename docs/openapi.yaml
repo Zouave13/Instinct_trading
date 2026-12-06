@@ -1338,7 +1338,9 @@ components:
         filled_quantity: { $ref: "#/components/schemas/Decimal" }
         remaining_quantity: { $ref: "#/components/schemas/Decimal" }
         average_fill_price: { $ref: "#/components/schemas/NullableDecimal" }
-        fees_paid: { $ref: "#/components/schemas/NullableDecimal" }
+        fees_paid: { $ref: "#/components/schemas/NullableDecimal", description: "Frais constatés ; null = inconnus (fill taker sans montant de frais publié), jamais 0 inventé" }
+        fees_status: { type: string, enum: [connus, inconnus] }
+        fees_estimated_from_schedule: { $ref: "#/components/schemas/NullableDecimal", description: "Si frais inconnus : estimation par le barème du marché (parts exécutées × frais taker par part), jamais un montant constaté" }
         time_in_force: { type: string, enum: [GTC, GTD] }
         expires_at: { $ref: "#/components/schemas/NullableTimestamp" }
         post_only: { type: boolean }
@@ -1350,7 +1352,7 @@ components:
         reject_code: { type: [string, "null"] }
         reject_reason: { type: [string, "null"] }
         cancel_state: { type: [string, "null"] }
-        reconcile_state: { type: [string, "null"] }
+        reconcile_state: { type: [string, "null"], description: "none | pending (quantités pas encore confirmées) | ok (quantités exécutées égales à celles de Polymarket) | divergent | indeterminate. Le règlement on-chain se lit par fill (settlement_status : matched, mined, confirmed, retrying, failed)." }
         unknown_since: { $ref: "#/components/schemas/NullableTimestamp" }
         channel: { type: string, enum: [api, telegram] }
         created_at: { $ref: "#/components/schemas/Timestamp" }

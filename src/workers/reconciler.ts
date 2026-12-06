@@ -14,7 +14,9 @@ import { setHealth } from "./health.js";
 type Settlement = "matched" | "mined" | "confirmed" | "retrying" | "failed";
 
 export function settlementFrom(status: string): Settlement {
-  switch (status.toUpperCase()) {
+  // Le SDK v2 normalise les statuts de trade en « TRADE_STATUS_* » (ex. TRADE_STATUS_CONFIRMED) : préfixe retiré, sinon
+  // tout règlement resterait « matched » et un échec (TRADE_STATUS_FAILED) ne serait jamais détecté.
+  switch (status.toUpperCase().replace(/^TRADE_STATUS_/, "")) {
     case "MINED":
       return "mined";
     case "CONFIRMED":
@@ -76,7 +78,9 @@ export class Reconciler {
     }
     const { rows } = await db.query<OrderRow>(
       `SELECT * FROM orders WHERE account_id = $1 AND mode = 'live'
-         AND (state IN ('unknown','open','partially_filled') OR (state = 'submitting' AND updated_at < now() - interval '60 seconds'))
+         AND (state IN ('unknown','open','partially_filled') OR (state = 'submitting' AND updated_at < now() - interval '60 seconds')
+              -- Ordre terminé (souvent exécuté via l'ingestion des trades) encore « pending » : confirmation des quantités.
+              OR (state IN ('filled','cancelled','expired') AND reconcile_state = 'pending' AND updated_at > now() - interval '7 days'))
        ORDER BY created_at`,
       [this.accountId]
     );
@@ -100,6 +104,10 @@ export class Reconciler {
     await withTransaction(this.deps.db, async (c) => {
       await lockKey(c, `account:${o.account_id}`);
       const cur = (await getOrderRow(c, o.id, true))!;
+      if (["filled", "cancelled", "expired"].includes(cur.state) && cur.reconcile_state === "pending") {
+        await this.confirmTerminal(c, cur, upstream);
+        return;
+      }
       if (!["unknown", "open", "partially_filled", "submitting"].includes(cur.state)) return;
       if (!upstream) {
         if (cur.state === "submitting") {
@@ -156,11 +164,51 @@ export class Reconciler {
     if (reconcile === "divergent" && hasFailed) await this.alert(c, row, "settlement_failed", "Règlement échoué sur au moins un fill : quantité exécutée corrigée, vérification requise");
   }
 
+  /**
+   * Ordre terminé encore « pending » : aucune transition d'état, seulement la confirmation que les quantités exécutées
+   * (fills non échoués) correspondent à celles de Polymarket. ok : égalité ; pending : fills pas encore tous ingérés ;
+   * divergent : plus de parts chez DTrader que chez Polymarket, ou règlement échoué (alerte).
+   */
+  private async confirmTerminal(c: Parameters<typeof getOrderRow>[0], cur: OrderRow, up: UpstreamOrder | null): Promise<void> {
+    if (!up) {
+      await c.query("UPDATE orders SET last_reconciled_at = now() WHERE id = $1", [cur.id]);
+      return;
+    }
+    const status = up.status.toLowerCase();
+    const agg = (
+      await c.query<{ qty: string; failed: string }>(
+        `SELECT COALESCE(SUM(quantity) FILTER (WHERE settlement_status <> 'failed'), 0)::text AS qty,
+                COUNT(*) FILTER (WHERE settlement_status = 'failed')::text AS failed
+           FROM fills WHERE order_uuid = $1`,
+        [cur.id]
+      )
+    ).rows[0]!;
+    const ours = new D(agg.qty);
+    const theirs = new D(up.size_matched);
+    const final = status === "matched" || ENDED_STATUSES.has(status);
+    let reconcile: "ok" | "pending" | "divergent" = "pending";
+    if (Number(agg.failed) > 0 || ours.gt(theirs)) reconcile = "divergent";
+    else if (final && ours.eq(theirs)) reconcile = "ok";
+    await c.query("UPDATE orders SET reconcile_state = $2, upstream_status = $3, last_reconciled_at = now() WHERE id = $1", [cur.id, reconcile, status]);
+    if (reconcile === "divergent" && ours.gt(theirs)) {
+      await this.alert(c, cur, "quantite_divergente", `Exécuté selon DTrader ${ours.toFixed()} > Polymarket ${theirs.toFixed()} : vérification requise`);
+    }
+  }
+
   /** Ingestion des trades (dédoublonnés) pour les ordres DTrader, côté taker et côté maker. */
   async ingestTrades(): Promise<{ inserted: number; updated: number }> {
     const { db, trading } = this.deps;
-    const since = await db.query<{ t: Date | null }>("SELECT MAX(matched_at) AS t FROM fills WHERE account_id = $1", [this.accountId]);
-    const sinceEpoch = since.rows[0]!.t ? Math.floor(since.rows[0]!.t.getTime() / 1000) - 6 * 3600 : null;
+    // Fenêtre relue : 6 h avant le fill le plus récent ET au moins depuis le plus ancien fill dont le règlement n'est pas
+    // définitif (matched, mined, retrying), pour suivre chaque exécution jusqu'à « confirmed » ou « failed » ; 14 j au plus.
+    const since = await db.query<{ t: Date | null }>(
+      `SELECT GREATEST(
+                LEAST(MAX(matched_at) - interval '6 hours',
+                      COALESCE(MIN(matched_at) FILTER (WHERE settlement_status IN ('matched', 'mined', 'retrying')) - interval '10 minutes', MAX(matched_at) - interval '6 hours')),
+                now() - interval '14 days') AS t
+         FROM fills WHERE account_id = $1`,
+      [this.accountId]
+    );
+    const sinceEpoch = since.rows[0]!.t ? Math.floor(since.rows[0]!.t.getTime() / 1000) : null;
     const trades = await trading.listAccountTrades(sinceEpoch);
     const { rows: ours } = await db.query<{ id: string; key: string }>(
       `SELECT id, lower(COALESCE(order_id, precomputed_order_hash)) AS key FROM orders
@@ -169,6 +217,7 @@ export class Reconciler {
     );
     const byKey = new Map(ours.map((r) => [r.key, r.id]));
     const touched = new Set<string>();
+    const settlementFailed = new Set<string>();
     let inserted = 0;
     let updated = 0;
     for (const t of trades) {
@@ -196,6 +245,7 @@ export class Reconciler {
         if (res === "updated") updated++;
         if (res !== "unchanged") touched.add(leg.orderUuid);
         if (res !== "unchanged" && settlementFrom(t.status) === "failed") {
+          settlementFailed.add(leg.orderUuid);
           await withTransaction(db, async (c) => {
             const order = (await getOrderRow(c, leg.orderUuid))!;
             await this.alert(c, order, `fill_failed:${t.trade_id}`, `Règlement ÉCHOUÉ pour le trade ${t.trade_id} : non comptabilisé comme exécution`);
@@ -208,6 +258,9 @@ export class Reconciler {
         await lockKey(c, `account:${this.accountId}`);
         await getOrderRow(c, uuid, true);
         let row = await recomputeOrder(c, uuid);
+        // Règlement échoué (même après « filled ») : exécution retirée par recomputeOrder, ordre marqué divergent
+        // (l'alerte est déjà envoyée) ; l'état terminal n'est pas réécrit sans vérification.
+        if (settlementFailed.has(uuid)) await c.query("UPDATE orders SET reconcile_state = 'divergent' WHERE id = $1", [uuid]);
         if (["open", "partially_filled"].includes(row.state)) {
           const target = activeStateFor(row);
           // « filled » seulement si toutes les parts sont exécutées avec un règlement non échoué.

@@ -251,7 +251,7 @@ export class TelegramCommands {
         if (r.strategies.length === 0) return `${r.simulated ? "[PAPER] " : "[COMPTE RÉEL] "}Aucune stratégie dans le journal DTrader.`;
         const lines = r.strategies.slice(0, 15).map((x) =>
           `- ${untrusted(x.strategy_id, 40)} : ${x.orders.total} ordre(s) (${x.orders.active} actif(s), ${x.orders.filled} exécuté(s), ${x.orders.partially_filled} partiel(s), ${x.orders.rejected} rejeté(s)${x.orders.unknown ? `, ${x.orders.unknown} INCERTAIN(S)` : ""})\n` +
-          `  achats ${x.flows.bought_cost} $ | ventes ${x.flows.sold_proceeds} $ | frais ${x.flows.fees} $ | réalisé (assets refermés) ${x.realized_pnl_closed_assets ?? "n/d"} $ | assets ouverts ${x.open_assets}`
+          `  achats ${x.flows.bought_cost} $ | ventes ${x.flows.sold_proceeds} $ | frais ${x.flows.fees ?? `inconnus (barème ≈ ${x.flows.fees_estimated_from_schedule ?? "?"})`} $ | réalisé (assets refermés) ${x.realized_pnl_closed_assets ?? "n/d"} $ | assets ouverts ${x.open_assets}`
         );
         return [`${r.simulated ? "[PAPER] " : "[COMPTE RÉEL] "}Stratégies (journal DTrader, flux et non gains latents) :`, ...lines, "Latent : /positions. Limites d'attribution : GET /v1/strategies."].join("\n");
       }
@@ -280,7 +280,7 @@ export class TelegramCommands {
         return [
           `${o.simulated ? "[PAPER]" : "[LIVE]"} Ordre ${o.state}${o.cancel_state ? ` | annulation : ${o.cancel_state}` : ""}${o.reconcile_state !== "none" ? ` | réconciliation : ${o.reconcile_state}` : ""}`,
           `${o.side.toUpperCase()} ${o.quantity} × « ${untrusted(o.outcome_label, 30)} » @ ${o.limit_price} (marché ${o.market_id}, ${o.time_in_force}${o.post_only ? ", post-only" : ""})`,
-          `Exécuté ${o.filled_quantity}${o.average_fill_price ? ` @ moy. ${o.average_fill_price}` : ""} | restant ${o.remaining_quantity} | frais ${o.fees_paid}`,
+          `Exécuté ${o.filled_quantity}${o.average_fill_price ? ` @ moy. ${o.average_fill_price}` : ""} | restant ${o.remaining_quantity} | frais ${o.fees_paid ?? `inconnus (barème ≈ ${o.fees_estimated_from_schedule ?? "?"})`}`,
           fills.rows.length ? `Exécutions : ${fills.rows.map((f) => `${f.n} × ${SETTLEMENT_LABELS[f.settlement_status] ?? f.settlement_status} (${new D(f.qty).toFixed()} parts)`).join(" ; ")}` : "Exécutions : aucune",
           o.reject_code ? `Motif : ${o.reject_code} - ${untrusted(o.reject_reason, 200)}` : "",
           `client_order_id ${o.client_order_id}`,

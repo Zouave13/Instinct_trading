@@ -385,7 +385,8 @@ export class AccountService {
     if (!acc.id) return { account_id: null, simulated: acc.kind === "paper", strategies: [], attribution_limits: [] };
     const { rows } = await this.db.query<{
       strategy_id: string; orders: number; active: number; filled: number; partial: number; rejected: number; cancelled_unfilled: number; unknown: number;
-      bought_shares: string; bought_cost: string; sold_shares: string; sold_proceeds: string; fees: string; reserved_cash: string; last_order_at: Date;
+      bought_shares: string; bought_cost: string; sold_shares: string; sold_proceeds: string; fees: string | null; fees_unknown_orders: number;
+      fees_estimated: string; reserved_cash: string; last_order_at: Date;
     }>(
       `SELECT strategy_id, COUNT(*)::int AS orders,
               COUNT(*) FILTER (WHERE state IN ('validated','submitting','unknown','open','partially_filled'))::int AS active,
@@ -398,16 +399,22 @@ export class AccountService {
               COALESCE(SUM(filled_notional) FILTER (WHERE side = 'buy'), 0)::text AS bought_cost,
               COALESCE(SUM(filled_quantity) FILTER (WHERE side = 'sell'), 0)::text AS sold_shares,
               COALESCE(SUM(filled_notional) FILTER (WHERE side = 'sell'), 0)::text AS sold_proceeds,
-              COALESCE(SUM(fees_paid), 0)::text AS fees,
+              -- Frais : NULL si au moins un ordre exécuté a des frais inconnus (jamais 0 inventé) ; estimation séparée.
+              CASE WHEN COUNT(*) FILTER (WHERE filled_quantity > 0 AND fees_paid IS NULL) > 0 THEN NULL ELSE COALESCE(SUM(fees_paid), 0)::text END AS fees,
+              COUNT(*) FILTER (WHERE filled_quantity > 0 AND fees_paid IS NULL)::int AS fees_unknown_orders,
+              COALESCE(SUM(COALESCE(fees_paid, filled_quantity * fee_rate_reserved)), 0)::text AS fees_estimated,
               COALESCE(SUM(reserved_cash), 0)::text AS reserved_cash,
               MAX(created_at) AS last_order_at
          FROM orders WHERE account_id = $1 GROUP BY strategy_id ORDER BY MAX(created_at) DESC LIMIT 500`,
       [acc.id]
     );
-    const perAsset = await this.db.query<{ strategy_id: string; asset_id: string; net_shares: string; cash_flow: string }>(
+    const perAsset = await this.db.query<{ strategy_id: string; asset_id: string; net_shares: string; cash_flow: string; fees_estimated: boolean }>(
       `SELECT strategy_id, asset_id,
               SUM(CASE WHEN side = 'buy' THEN filled_quantity ELSE -filled_quantity END)::text AS net_shares,
-              (SUM(CASE WHEN side = 'sell' THEN filled_notional ELSE -filled_notional END) - SUM(fees_paid))::text AS cash_flow
+              -- Frais inconnus remplacés par l'estimation du barème, et signalés (fees_estimated).
+              (SUM(CASE WHEN side = 'sell' THEN filled_notional ELSE -filled_notional END)
+                 - SUM(COALESCE(fees_paid, filled_quantity * fee_rate_reserved)))::text AS cash_flow,
+              BOOL_OR(fees_paid IS NULL) AS fees_estimated
          FROM orders WHERE account_id = $1 AND filled_quantity > 0 GROUP BY strategy_id, asset_id`,
       [acc.id]
     );
@@ -428,8 +435,14 @@ export class AccountService {
           first_seen_at: regMap.get(r.strategy_id)?.first_seen_at.toISOString() ?? null,
           last_order_at: r.last_order_at.toISOString(),
           orders: { total: r.orders, active: r.active, filled: r.filled, partially_filled: r.partial, rejected: r.rejected, cancelled_or_expired_unfilled: r.cancelled_unfilled, unknown: r.unknown },
-          flows: { bought_shares: r.bought_shares, bought_cost: r.bought_cost, sold_shares: r.sold_shares, sold_proceeds: r.sold_proceeds, fees: r.fees, reserved_cash_open_orders: r.reserved_cash },
+          flows: {
+            bought_shares: r.bought_shares, bought_cost: r.bought_cost, sold_shares: r.sold_shares, sold_proceeds: r.sold_proceeds,
+            fees: r.fees, fees_unknown_orders: r.fees_unknown_orders,
+            fees_estimated_from_schedule: r.fees_unknown_orders > 0 ? new D(r.fees_estimated).toDecimalPlaces(6).toFixed() : null,
+            reserved_cash_open_orders: r.reserved_cash
+          },
           realized_pnl_closed_assets: closed.length ? closed.reduce((x, a) => x.plus(a.cash_flow), new D(0)).toFixed() : null,
+          realized_pnl_fee_basis: closed.some((a) => a.fees_estimated) ? "estimation barème (frais inconnus sur au moins un ordre)" : "frais constatés",
           closed_assets: closed.length,
           open_assets: open.length,
           net_cost_open_assets: open.length ? open.reduce((x, a) => x.minus(a.cash_flow), new D(0)).toFixed() : null,

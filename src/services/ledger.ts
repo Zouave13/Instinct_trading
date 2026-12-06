@@ -51,7 +51,8 @@ export type OrderRow = {
   signed_order: Record<string, unknown> | null;
   filled_quantity: string;
   filled_notional: string;
-  fees_paid: string;
+  /** null : frais inconnus (au moins un fill taker sans montant publié). */
+  fees_paid: string | null;
   reserved_cash: string;
   reserved_shares: string;
   fee_rate_reserved: string;
@@ -101,7 +102,10 @@ export function presentOrder(o: OrderRow) {
     filled_quantity: filled.toFixed(),
     remaining_quantity: isActive(o.state) ? remaining.toFixed() : "0",
     average_fill_price: filled.gt(0) ? new D(o.filled_notional).div(filled).toDecimalPlaces(6).toFixed() : null,
-    fees_paid: canon(o.fees_paid),
+    fees_paid: o.fees_paid === null ? null : canon(o.fees_paid),
+    fees_status: o.fees_paid === null ? "inconnus" : "connus",
+    /** Estimation par le barème du marché (frais taker réservés par part × parts exécutées) : JAMAIS un montant constaté. */
+    fees_estimated_from_schedule: o.fees_paid === null ? new D(o.filled_quantity).mul(o.fee_rate_reserved).toDecimalPlaces(6).toFixed() : null,
     time_in_force: o.time_in_force,
     expires_at: iso(o.expires_at),
     post_only: o.post_only,
@@ -241,7 +245,9 @@ export function formatOrderNotification(o: PresentedOrder, previous: string | nu
 export async function recomputeOrder(q: Queryable, uuid: string): Promise<OrderRow> {
   const { rows } = await q.query<OrderRow>(
     `WITH agg AS (
-       SELECT COALESCE(SUM(quantity), 0) AS qty, COALESCE(SUM(quantity * price), 0) AS notional, COALESCE(SUM(fee), 0) AS fees
+       SELECT COALESCE(SUM(quantity), 0) AS qty, COALESCE(SUM(quantity * price), 0) AS notional,
+              -- Frais inconnus (fill taker sans montant publié) : NULL, jamais 0 inventé.
+              CASE WHEN COUNT(*) FILTER (WHERE fee IS NULL) > 0 THEN NULL ELSE COALESCE(SUM(fee), 0) END AS fees
          FROM fills WHERE order_uuid = $1 AND settlement_status <> 'failed'
      )
      UPDATE orders o SET

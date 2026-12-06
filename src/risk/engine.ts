@@ -146,7 +146,8 @@ export function evaluateRisk(i: RiskInput): RiskResult {
         requested: i.quantity.toFixed()
       });
     }
-    return { ok: true, reservedCash: "0", reservedShares: i.quantity.toFixed(), feePerShareReserved: "0", notional: notional.toFixed() };
+    // Vente : aucun cash réservé ; le frais taker par part du barème est conservé pour l'estimation des frais (jamais réservé).
+    return { ok: true, reservedCash: "0", reservedShares: i.quantity.toFixed(), feePerShareReserved: i.feePerShare.toFixed(), notional: notional.toFixed() };
   }
 
   // BUY : montant engagé = prix × quantité + frais taker maximum (réservés par prudence).

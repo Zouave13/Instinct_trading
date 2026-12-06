@@ -261,6 +261,38 @@ Instinct a suspendu une opportunité (RU-UA) en attendant « 15 min sans échec 
 
   Aucune règle de contrôle modifiée.
 
+## Premier cycle réel : réconciliation « pending » et frais Chicago (2026-12-06)
+
+Données rapportées par Instinct (non vérifiées par DTrader) :
+- RU-UA : achat 4,9036 pUSD, vente 4,8093 pUSD, frais nuls, résultat −0,0943 ;
+- Chicago : 5 parts à 0,20, frais 0,04, débit total 1,04 ;
+- trois transactions minées sur Polygon, les trois ordres en réconciliation `pending`.
+
+Défauts **reproduits** (tests rejoués sur le code serveur de c8ea8a2, qui échouent) :
+1. **Règlement jamais suivi** : le SDK v2 transmet les statuts de trade sous la forme `TRADE_STATUS_*` (`MINED`, `CONFIRMED`, `FAILED`…), que DTrader ne reconnaissait pas. Tous les fills restaient `matched`, et un règlement **échoué** n'était jamais détecté (ni retrait de l'exécution, ni alerte). La relecture des trades ne remontait de plus que 6 h avant le fill le plus récent.
+2. **`pending` figé** : un ordre accepté `matched` à la soumission est enregistré `pending`. Passé à `filled` par l'ingestion des trades, il sortait de la boucle de réconciliation sans que `reconcile_state` soit mis à jour.
+3. **Frais inconnus affichés à 0** : `fees_paid = COALESCE(SUM(fee), 0)` alors que le frais d'un fill taker est `NULL`. L'ordre, les flux de stratégie et le réalisé présentaient 0. Les ventes n'enregistraient pas non plus le frais du barème (aucune estimation possible).
+
+Sans lien établi entre eux : le `pending` (défaut 2) ne modifie ni les frais ni les réservations. Les 0,04 de Chicago correspondent au barème si le marché applique 0,05 × p(1−p), soit 0,008 par part à 0,20 (hypothèse à confirmer par `fee_rate_reserved` et par `entry_fees` publiés par la Data API).
+
+Conséquences vérifiées par les tests :
+- les réservations sont libérées dès l'exécution (indépendamment de `reconcile_state`) ;
+- le disponible vient du solde relu au CLOB, après débit réel des frais ;
+- l'inventaire d'une vente est relu au CLOB ;
+- la soumission suivante n'est pas bloquée ;
+- le journal (frais, coût net, réalisé) sous-estimait les coûts ;
+- un règlement échoué serait passé inaperçu.
+
+Correctif (non déployé) :
+- `settlementFrom` retire le préfixe `TRADE_STATUS_` ;
+- la relecture des trades remonte jusqu'au plus ancien fill non réglé (14 jours au plus) ;
+- les ordres terminés encore `pending` sont confirmés par quantités, sans changement d'état ;
+- un règlement échoué marque l'ordre `divergent` ;
+- frais inconnus `null`, avec une estimation par le barème clairement étiquetée (migration 0008) ;
+- frais du barème conservés pour les ventes.
+
+Tests : `tests/integration/settlement-fees.test.ts` et `tests/unit/open-orders.test.ts`, qui passent les trades par le vrai SDK.
+
 ## Mise à jour au réveil (NON exécutée en production)
 
 Le `deploy.sh` en production (cfbb359) est l'ancienne version : on récupère d'abord le commit, pour que la **nouvelle** version du script s'exécute dès le départ. La sauvegarde est configurée avant la migration 0003 (ajout d'une colonne avec valeur par défaut, compatible avec l'ancien code en cas de retour arrière).
