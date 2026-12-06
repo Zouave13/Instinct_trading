@@ -239,6 +239,28 @@ Contexte : Instinct trade désormais en autonomie. Un doublon de sa tâche de su
 - La charge Data API se mesure déjà avec le journal `positions_read_attempts` (processus, usage, résultat) ; les appels HTTP à DTrader avec les journaux de l'API. Procédure en lecture seule et limites statistiques : `docs/mesure-lectures.md`.
 - **Aucun correctif serveur** : la réduction s'obtient côté Instinct (suivi par `/v1/status`, `/v1/positions` seulement avant une décision ou après une exécution). L'instrumentation supplémentaire envisagée (journal de toutes les requêtes amont et des requêtes API) a été abandonnée : non nécessaire pour répondre.
 
+## Incident de notification ≠ autorisation de décision (2026-12-06)
+
+Instinct a suspendu une opportunité (RU-UA) en attendant « 15 min sans échec », confondant la clôture de l'incident de notification avec l'autorisation de décision. Il a corrigé son interprétation.
+
+- **Chemin de soumission de c8ea8a2 (testé)** : ni l'incident, ni la santé des composants, ni l'état partagé des positions ne sont lus par `POST /v1/order`. Les cinq scénarios de `tests/integration/submission-path.test.ts` passent sur le code serveur de c8ea8a2, une fois retirées les deux assertions sur les nouveaux champs :
+  - incident ouvert et données fraîches : achat et vente acceptés ;
+  - positions périmées : décision de portefeuille suspendue, achat et vente acceptés sur lectures directes, vente refusée si l'inventaire CLOB est illisible ;
+  - avec une limite d'exposition active, seul l'achat est refusé (`donnees_perimees`, règle `positions_snapshot`) ;
+  - reprise : décision possible dès la première lecture réussie, incident encore ouvert ;
+  - refus avec code et règle stables.
+- **Défauts établis (textes et sémantique, pas le comportement)** :
+  - l'alerte Telegram disait « décisions… à suspendre » et annonçait le rétablissement après 15 min sans échec ;
+  - le rappel disait « toujours à suspendre » ;
+  - le runbook liait la suspension à la durée de l'incident ;
+  - `positions_data.incident.recovery_confirmation` (« en attente (15 min sans échec) ») et l'événement `system.degraded` ne disaient pas que l'incident n'interdit rien.
+- **Correctif** :
+  - textes d'alerte, de rappel et de rétablissement clarifiés ;
+  - `notification_only: true` et `affects_operations: false` dans `positions_data.incident` et dans l'événement ;
+  - ligne `/status` de Telegram, `docs/instinct.md`, runbook et OpenAPI mis à jour.
+
+  Aucune règle de contrôle modifiée.
+
 ## Mise à jour au réveil (NON exécutée en production)
 
 Le `deploy.sh` en production (cfbb359) est l'ancienne version : on récupère d'abord le commit, pour que la **nouvelle** version du script s'exécute dès le départ. La sauvegarde est configurée avant la migration 0003 (ajout d'une colonne avec valeur par défaut, compatible avec l'ancien code en cas de retour arrière).

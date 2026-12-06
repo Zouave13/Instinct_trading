@@ -52,9 +52,14 @@ describe("incident regroupé « positions Polymarket » : notifications humaines
     const msgs = await outbox();
     expect(msgs).toHaveLength(1);
     expect(msgs[0]!.text).toMatch(/^ALERTE positions Polymarket : lecture impossible depuis 3 min \(rate_limited HTTP 429\)/);
-    expect(msgs[0]!.text).toContain("Rappel au plus toutes les 30 min ; un seul message de rétablissement");
+    // L'alerte dit explicitement qu'elle n'interdit rien et que la décision suit /status, pas le message de rétablissement.
+    expect(msgs[0]!.text).toContain("Cet incident concerne la NOTIFICATION : il n'interdit aucune opération.");
+    expect(msgs[0]!.text).toContain("possibles de nouveau dès la prochaine lecture réussie, sans attendre de message");
+    expect(msgs[0]!.text).toContain("il confirme la stabilité et ne conditionne rien");
+    expect(msgs[0]!.text).not.toMatch(/sont à suspendre/);
     const ev = await h.db.query("SELECT payload FROM event_outbox WHERE type = 'system.degraded'");
     expect(ev.rows).toHaveLength(1);
+    expect(ev.rows[0].payload.data).toMatchObject({ component: "positions_polymarket", notification_only: true, affects_operations: false });
   });
 
   it("échec bref (< 3 min) puis rétablissement : aucune notification, incident clos sans message après confirmation", async () => {
@@ -97,6 +102,7 @@ describe("incident regroupé « positions Polymarket » : notifications humaines
     expect(msgs.map((m) => m.dedupe_key.replace(/:\d+:/, ":N:"))).toEqual(["incident:N:alert", "incident:N:reminder:1", "incident:N:recovered"]);
     expect(msgs[1]!.text).toMatch(/^RAPPEL positions Polymarket : incident ouvert depuis .* 2 épisode\(s\)/);
     expect(msgs[2]!.text).toMatch(/^Rétabli \(confirmé\) : positions Polymarket lues normalement depuis 15 min\. .* 2 épisode\(s\)/);
+    expect(msgs[2]!.text).toContain("Ce message confirme seulement la stabilité");
     const inc = (await h.db.query("SELECT episodes, reminders, recovery_notified FROM incidents")).rows[0];
     expect(inc).toMatchObject({ episodes: 2, reminders: 1, recovery_notified: true });
   });

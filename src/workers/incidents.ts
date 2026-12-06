@@ -98,7 +98,16 @@ export class IncidentWatch {
         const continuous = now.getTime() - inc.bad_since!.getTime();
         if (!inc.alerted_at && continuous >= ALERT_AFTER_MS) {
           const text = await this.alertText(c, inc, now, bad);
-          await this.deps.notifier.emit(c, "system.degraded", { component: fam.family, status: "degraded", since: inc.bad_since!.toISOString(), episodes: inc.episodes }, `incident:${inc.id}:event`);
+          await this.deps.notifier.emit(
+            c,
+            "system.degraded",
+            {
+              component: fam.family, status: "degraded", since: inc.bad_since!.toISOString(), episodes: inc.episodes,
+              // Incident de NOTIFICATION : il n'interdit aucune opération ; l'autorisation de décision est structurée ailleurs.
+              notification_only: true, affects_operations: false, decision_source: "GET /v1/status → positions_data.decision"
+            },
+            `incident:${inc.id}:event`
+          );
           await this.deps.notifier.telegram(c, text, `incident:${inc.id}:alert`, { priority: "alerte" });
           await c.query("UPDATE incidents SET alerted_at = $2, last_reminder_at = $2 WHERE id = $1", [inc.id, now]);
           return "alerted";
@@ -119,8 +128,12 @@ export class IncidentWatch {
       }
       // Rétablissement confirmé : aucun état dégradé depuis CONFIRM et un instantané réussi depuis le dernier échec.
       if (now.getTime() - inc.last_bad_at.getTime() < CONFIRM_MS) return "none";
-      const snap = await c.query("SELECT 1 FROM portfolio_snapshots WHERE account_id LIKE 'live:%' AND as_of > $1 LIMIT 1", [inc.last_bad_at]);
+      const snap = await c.query<{ as_of: Date }>(
+        "SELECT as_of FROM portfolio_snapshots WHERE account_id LIKE 'live:%' AND as_of > $1 ORDER BY as_of LIMIT 1",
+        [inc.last_bad_at]
+      );
       if (snap.rowCount === 0) return "none";
+      const firstGood = snap.rows[0]!.as_of;
       const summary = await this.summary(c, inc, now);
       await c.query("UPDATE incidents SET closed_at = $2, recovery_notified = $3, details = details || $4 WHERE id = $1", [
         inc.id, now, inc.alerted_at !== null, JSON.stringify({ summary })
@@ -131,7 +144,8 @@ export class IncidentWatch {
         `Rétabli (confirmé) : ${fam.label} lues normalement depuis ${minutes(now.getTime() - inc.last_bad_at.getTime())}. ` +
           `Incident ${hhmm(inc.opened_at)}–${hhmm(inc.last_bad_at)} UTC (${minutes(inc.last_bad_at.getTime() - inc.opened_at.getTime())}), ` +
           `${inc.episodes} épisode(s), ${summary.failed_requests} requête(s) refusée(s) sur ${summary.requests}, ` +
-          `âge maximal des données ${summary.max_data_age_seconds !== null ? minutes(summary.max_data_age_seconds * 1000) : "inconnu"}.`,
+          `âge maximal des données ${summary.max_data_age_seconds !== null ? minutes(summary.max_data_age_seconds * 1000) : "inconnu"}. ` +
+          `Ce message confirme seulement la stabilité : les lectures avaient repris dès ${hhmm(firstGood)} UTC, et les décisions dès que /status l'indiquait.`,
         `incident:${inc.id}:recovered`,
         { priority: "alerte" }
       );
@@ -181,9 +195,10 @@ export class IncidentWatch {
       `ALERTE ${this.fam.label} : lecture impossible depuis ${minutes(now.getTime() - inc.bad_since!.getTime())} (${this.cause(bad)}).`,
       `Dernière lecture réussie : ${last.at ? `${hhmm(last.at)} UTC (âge ${minutes(now.getTime() - last.at.getTime())})` : "aucune"}. ` +
         `${s.failed_requests} requête(s) refusée(s) sur ${s.requests} depuis ${hhmm(inc.opened_at)} UTC ; ${inc.episodes} épisode(s).`,
-      "Effet : les décisions qui dépendent des positions sont à suspendre (positions marquées PÉRIMÉ ou indisponibles) ; " +
-        "achats et ventes gardent leurs contrôles en direct (cash, ordres ouverts, parts détenues).",
-      "Suivi : /status. Rappel au plus toutes les 30 min ; un seul message de rétablissement, après 15 min sans échec."
+      "Cet incident concerne la NOTIFICATION : il n'interdit aucune opération. Décisions de portefeuille : selon /status " +
+        "(positions_data.decision), possibles de nouveau dès la prochaine lecture réussie, sans attendre de message. " +
+        "Achats et ventes : contrôles directs inchangés (cash, ordres ouverts, parts détenues relues au CLOB).",
+      "Rappel au plus toutes les 30 min. Le message « Rétabli (confirmé) » arrive après 15 min sans échec : il confirme la stabilité et ne conditionne rien."
     ].join("\n");
   }
 
@@ -193,7 +208,7 @@ export class IncidentWatch {
     return (
       `RAPPEL ${this.fam.label} : incident ouvert depuis ${hhmm(inc.opened_at)} UTC (${minutes(now.getTime() - inc.opened_at.getTime())}), ` +
       `toujours en échec (${this.cause(bad)}) ; ${inc.episodes} épisode(s), ${s.failed_requests} refus sur ${s.requests} requête(s). ` +
-      `Dernière lecture réussie : ${last.at ? `${hhmm(last.at)} UTC` : "aucune"}. Décisions dépendant des positions toujours à suspendre.`
+      `Dernière lecture réussie : ${last.at ? `${hhmm(last.at)} UTC` : "aucune"}. L'incident n'interdit rien : décision de portefeuille selon /status (positions_data.decision).`
     );
   }
 }
@@ -222,6 +237,10 @@ export async function openIncident(q: { query: Db["query"] }, family = POSITIONS
     last_degraded_at: r.last_bad_at.toISOString(),
     episodes: r.episodes,
     alerted: r.alerted_at !== null,
-    recovery_confirmation: r.bad_since === null ? `en attente (${CONFIRM_MS / 60_000} min sans échec)` : null
+    recovery_confirmation:
+      r.bad_since === null ? `stabilité en cours de confirmation pour la notification (${CONFIRM_MS / 60_000} min sans échec) ; sans effet sur les opérations` : null,
+    /** Incident de notification humaine : n'interdit aucune opération (autorisation de décision : positions_data.decision). */
+    notification_only: true,
+    affects_operations: false
   };
 }

@@ -61,7 +61,9 @@ function positionsLine(p: PositionsData | undefined): string {
   if (!p || p.state === "non_configure") return "Positions Polymarket : wallet non configuré";
   const age = p.age_seconds === null || p.age_seconds === undefined ? "aucune lecture" : `lues il y a ${p.age_seconds < 120 ? `${p.age_seconds} s` : `${Math.round(p.age_seconds / 60)} min`}`;
   const err = p.consecutive_failures && p.last_error?.kind ? ` ; ${p.consecutive_failures} échec(s) en cours (${p.last_error.kind}${p.last_error.http_status ? ` HTTP ${p.last_error.http_status}` : ""})` : "";
-  const inc = p.incident ? `\nIncident ouvert depuis ${p.incident.opened_at.slice(11, 19)} UTC (${p.incident.episodes} épisode(s)${p.incident.alerted ? ", alerte envoyée" : ""})` : "";
+  const inc = p.incident
+    ? `\nIncident de notification ouvert depuis ${p.incident.opened_at.slice(11, 19)} UTC (${p.incident.episodes} épisode(s)${p.incident.alerted ? ", alerte envoyée" : ""}) : n'interdit aucune opération`
+    : "";
   const dec = p.usage?.decision_portefeuille;
   const decision = dec ? `\nDécisions dépendant des positions : ${dec.autorisee ? "possibles" : `À SUSPENDRE (${dec.raisons.join(" ; ")})`}` : "";
   return `Positions Polymarket : ${p.state.toUpperCase()}, ${age}${err}${inc}${decision}`;

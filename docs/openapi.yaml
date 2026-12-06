@@ -1519,7 +1519,9 @@ components:
             last_degraded_at: { type: string, format: date-time }
             episodes: { type: integer }
             alerted: { type: boolean }
-            recovery_confirmation: { type: [string, "null"] }
+            recovery_confirmation: { type: [string, "null"], description: "Confirmation de stabilité pour la notification humaine (15 min sans échec) ; ne conditionne aucune opération" }
+            notification_only: { type: boolean, const: true }
+            affects_operations: { type: boolean, const: false, description: "L'incident n'interdit aucune opération : autorisation de décision = positions_data.decision" }
         usage:
           type: object
           description: "Règle et autorisation par opération ; decision_portefeuille.autorisee = false => SUSPENDRE les décisions qui dépendent des positions."

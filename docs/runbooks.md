@@ -171,7 +171,7 @@ UPDATE event_outbox SET status = 'pending', attempts = 0, next_attempt_at = now(
   - `docker compose exec -T api node dist/cli/admin.js rapports 24` : rapports horaires enregistrés par le worker ;
   - `docker compose exec -T api node dist/cli/admin.js bilan 24` : bilan détaillé sur une fenêtre au choix ;
   - `docker compose exec -T api node dist/cli/admin.js dossier-support 24` : brouillon pour le support Polymarket, **à relire, jamais envoyé automatiquement**.
-- **Actions** : aucune relance manuelle, aucun changement d'IP, de compte ou de proxy. Si l'incident dure, Instinct suspend les décisions qui dépendent des positions (`decision.usable = false`).
+- **Actions** : aucune relance manuelle, aucun changement d'IP, de compte ou de proxy. L'incident est une notification : il n'interdit rien. Instinct suspend ses décisions de portefeuille seulement tant que `positions_data.decision.usable = false`, et les reprend dès que ce champ redevient vrai, sans attendre « Rétabli (confirmé) ». Achats et ventes gardent leurs contrôles directs.
 
 ## 10. Worker arrêté (`/health/worker` en 503)
 
