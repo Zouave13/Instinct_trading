@@ -31,6 +31,10 @@ export function settlementFrom(status: string): Settlement {
 }
 
 const LIVE_STATUSES = new Set(["live", "delayed", "unmatched"]);
+/** Règlement d'un fill non confirmé au-delà duquel l'absence devient visible (alerte, état indéterminé). */
+const SETTLEMENT_ALERT_AFTER_MS = 60 * 60_000;
+/** Délai d'attente des trades d'un ordre accepté « matched » à la soumission. */
+const MATCHED_TRADES_GRACE_MS = 10 * 60_000;
 const ENDED_STATUSES = new Set(["canceled", "cancelled", "canceled_market_resolved", "invalid", "expired"]);
 
 /**
@@ -80,7 +84,7 @@ export class Reconciler {
       `SELECT * FROM orders WHERE account_id = $1 AND mode = 'live'
          AND (state IN ('unknown','open','partially_filled') OR (state = 'submitting' AND updated_at < now() - interval '60 seconds')
               -- Ordre terminé (souvent exécuté via l'ingestion des trades) encore « pending » : confirmation des quantités.
-              OR (state IN ('filled','cancelled','expired') AND reconcile_state = 'pending' AND updated_at > now() - interval '7 days'))
+              OR (state IN ('filled','cancelled','expired') AND reconcile_state IN ('pending', 'indeterminate') AND updated_at > now() - interval '7 days'))
        ORDER BY created_at`,
       [this.accountId]
     );
@@ -104,7 +108,7 @@ export class Reconciler {
     await withTransaction(this.deps.db, async (c) => {
       await lockKey(c, `account:${o.account_id}`);
       const cur = (await getOrderRow(c, o.id, true))!;
-      if (["filled", "cancelled", "expired"].includes(cur.state) && cur.reconcile_state === "pending") {
+      if (["filled", "cancelled", "expired"].includes(cur.state) && ["pending", "indeterminate"].includes(cur.reconcile_state)) {
         await this.confirmTerminal(c, cur, upstream);
         return;
       }
@@ -114,6 +118,11 @@ export class Reconciler {
           await transition(c, this.deps.notifier, cur, "unknown", "reconciler", { unknown_since: new Date(), reconcile_state: "indeterminate" }, { reason: "submitting sans trace côté Polymarket" });
         } else if (cur.state === "unknown") {
           await c.query("UPDATE orders SET reconcile_state = 'indeterminate', last_reconciled_at = now() WHERE id = $1", [cur.id]);
+        } else if ((cur.upstream_status ?? "").toLowerCase() === "matched") {
+          // Accepté « matched » à la soumission (exécuté à l'arrivée) : Polymarket ne le renvoie pas via fetchOrder
+          // (404 constaté en production). Ni exécuté ni annulé sur cette seule base : on attend les trades authentifiés
+          // (ingérés en tête de chaque passage) ; réservation conservée ; au-delà du délai, absence rendue visible.
+          await this.awaitTradesForMatched(c, cur);
         } else {
           // Ordre connu comme ouvert mais introuvable : divergence, aucune libération de réservation.
           await c.query("UPDATE orders SET reconcile_state = 'divergent', last_reconciled_at = now() WHERE id = $1", [cur.id]);
@@ -171,7 +180,7 @@ export class Reconciler {
    */
   private async confirmTerminal(c: Parameters<typeof getOrderRow>[0], cur: OrderRow, up: UpstreamOrder | null): Promise<void> {
     if (!up) {
-      await c.query("UPDATE orders SET last_reconciled_at = now() WHERE id = $1", [cur.id]);
+      await this.confirmByTrades(c, cur);
       return;
     }
     const status = up.status.toLowerCase();
@@ -189,10 +198,80 @@ export class Reconciler {
     let reconcile: "ok" | "pending" | "divergent" = "pending";
     if (Number(agg.failed) > 0 || ours.gt(theirs)) reconcile = "divergent";
     else if (final && ours.eq(theirs)) reconcile = "ok";
-    await c.query("UPDATE orders SET reconcile_state = $2, upstream_status = $3, last_reconciled_at = now() WHERE id = $1", [cur.id, reconcile, status]);
+    const detail =
+      reconcile === "ok" ? `confirmé par l'ordre Polymarket : ${theirs.toFixed()} part(s) exécutée(s), égal aux fills`
+      : reconcile === "pending" ? `en attente : ordre Polymarket ${status}, ${theirs.toFixed()} part(s) exécutée(s) contre ${ours.toFixed()} dans les fills`
+      : Number(agg.failed) > 0 ? "règlement échoué sur au moins un fill" : `exécuté selon DTrader ${ours.toFixed()} > Polymarket ${theirs.toFixed()}`;
+    await c.query("UPDATE orders SET reconcile_state = $2, upstream_status = $3, reconcile_detail = $4, last_reconciled_at = now() WHERE id = $1", [cur.id, reconcile, status, detail]);
     if (reconcile === "divergent" && ours.gt(theirs)) {
       await this.alert(c, cur, "quantite_divergente", `Exécuté selon DTrader ${ours.toFixed()} > Polymarket ${theirs.toFixed()} : vérification requise`);
     }
+  }
+
+  /**
+   * Ordre terminé introuvable via fetchOrder (404). Le 404 seul ne prouve rien (ni exécution, ni annulation, ni absence
+   * de fill) : seule preuve admise, les trades AUTHENTIFIÉS du compte rattachés à l'ordre par son identifiant (fills
+   * ingérés), réglés « confirmed ». ok seulement si tous les fills sont confirmés et totalisent exactement la quantité
+   * d'un ordre « filled » ; sinon en attente, divergent ou indéterminé, avec motif visible et alerte. Aucun état modifié.
+   */
+  private async confirmByTrades(c: Parameters<typeof getOrderRow>[0], cur: OrderRow): Promise<void> {
+    const f = (
+      await c.query<{ n: number; confirmed: number; failed: number; confirmed_qty: string; oldest_unsettled: Date | null }>(
+        `SELECT COUNT(*)::int AS n,
+                COUNT(*) FILTER (WHERE settlement_status = 'confirmed')::int AS confirmed,
+                COUNT(*) FILTER (WHERE settlement_status = 'failed')::int AS failed,
+                COALESCE(SUM(quantity) FILTER (WHERE settlement_status = 'confirmed'), 0)::text AS confirmed_qty,
+                MIN(matched_at) FILTER (WHERE settlement_status NOT IN ('confirmed', 'failed')) AS oldest_unsettled
+           FROM fills WHERE order_uuid = $1`,
+        [cur.id]
+      )
+    ).rows[0]!;
+    const qty = new D(cur.quantity);
+    const confirmedQty = new D(f.confirmed_qty);
+    const absent = "ordre introuvable via fetchOrder (404)";
+    let reconcile: "ok" | "pending" | "divergent" | "indeterminate";
+    let detail: string;
+    let alert: { kind: string; message: string } | null = null;
+    if (f.failed > 0) {
+      reconcile = "divergent";
+      detail = `${absent} ; règlement échoué sur ${f.failed} fill(s)`;
+    } else if (cur.state === "filled" && f.n > 0 && f.confirmed === f.n) {
+      if (confirmedQty.eq(qty)) {
+        reconcile = "ok";
+        detail = `confirmé par ${f.n} trade(s) authentifié(s) réglé(s) (confirmed) totalisant la quantité de l'ordre (${qty.toFixed()}) ; ${absent}`;
+      } else if (confirmedQty.gt(qty)) {
+        reconcile = "divergent";
+        detail = `${absent} ; trades confirmés ${confirmedQty.toFixed()} > quantité de l'ordre ${qty.toFixed()}`;
+        alert = { kind: "trades_excedent", message: `Trades confirmés (${confirmedQty.toFixed()}) supérieurs à la quantité de l'ordre (${qty.toFixed()}) : vérification requise` };
+      } else {
+        reconcile = "indeterminate";
+        detail = `${absent} ; trades confirmés ${confirmedQty.toFixed()} < quantité ${qty.toFixed()} : fill manquant possible`;
+        alert = { kind: "fill_manquant", message: `Ordre exécuté introuvable chez Polymarket et trades incomplets (${confirmedQty.toFixed()} / ${qty.toFixed()}) : vérification requise` };
+      }
+    } else if (cur.state === "filled" && f.n > f.confirmed) {
+      const late = f.oldest_unsettled !== null && f.oldest_unsettled.getTime() < Date.now() - SETTLEMENT_ALERT_AFTER_MS;
+      reconcile = late ? "indeterminate" : "pending";
+      detail = `${absent} ; règlement en cours : ${f.n - f.confirmed} fill(s) non confirmé(s) sur ${f.n}${late ? " depuis plus d'1 h" : ""}`;
+      if (late) alert = { kind: "reglement_non_confirme", message: "Règlement non confirmé depuis plus d'1 h pour un ordre introuvable chez Polymarket : vérification requise" };
+    } else {
+      // Annulé, expiré, ou « filled » sans fill : ni l'annulation ni l'absence d'autres exécutions ne sont prouvables.
+      reconcile = "indeterminate";
+      detail = `${absent} ; état ${cur.state} avec ${f.n} fill(s) (${confirmedQty.toFixed()} part(s) confirmée(s)) : non prouvable par les trades`;
+      alert = { kind: "absence_non_resolue", message: `Ordre ${cur.state} introuvable chez Polymarket et non confirmable par les trades : vérification requise` };
+    }
+    await c.query("UPDATE orders SET reconcile_state = $2, reconcile_detail = $3, last_reconciled_at = now() WHERE id = $1", [cur.id, reconcile, detail]);
+    if (alert) await this.alert(c, cur, alert.kind, alert.message);
+  }
+
+  /** Ordre accepté « matched » à la soumission, encore ouvert sans trade visible : attente bornée, puis absence visible. */
+  private async awaitTradesForMatched(c: Parameters<typeof getOrderRow>[0], cur: OrderRow): Promise<void> {
+    const since = cur.submitted_at ?? cur.updated_at;
+    const late = since.getTime() < Date.now() - MATCHED_TRADES_GRACE_MS;
+    const detail = late
+      ? "accepté « matched » à la soumission, introuvable via fetchOrder (404) et aucun trade authentifié après 10 min : réservation conservée"
+      : "accepté « matched » à la soumission ; trades authentifiés pas encore visibles ; réservation conservée";
+    await c.query("UPDATE orders SET reconcile_state = $2, reconcile_detail = $3, last_reconciled_at = now() WHERE id = $1", [cur.id, late ? "indeterminate" : "pending", detail]);
+    if (late) await this.alert(c, cur, "trades_absents", "Ordre accepté « matched » sans trade authentifié après 10 min (introuvable via fetchOrder) : réservation conservée, vérification requise");
   }
 
   /** Ingestion des trades (dédoublonnés) pour les ordres DTrader, côté taker et côté maker. */

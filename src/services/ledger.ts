@@ -61,6 +61,8 @@ export type OrderRow = {
   cancel_requested_at: Date | null;
   cancel_state: string | null;
   reconcile_state: string;
+  /** Motif de l'état de réconciliation (base de la confirmation ou absence non résolue). */
+  reconcile_detail: string | null;
   unknown_since: Date | null;
   last_reconciled_at: Date | null;
   validated_at: Date | null;
@@ -118,6 +120,7 @@ export function presentOrder(o: OrderRow) {
     reject_reason: o.reject_reason,
     cancel_state: o.cancel_state,
     reconcile_state: o.reconcile_state,
+    reconcile_detail: o.reconcile_detail ?? null,
     unknown_since: iso(o.unknown_since),
     channel: o.channel,
     created_at: o.created_at.toISOString(),

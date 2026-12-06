@@ -293,6 +293,28 @@ Correctif (non déployé) :
 
 Tests : `tests/integration/settlement-fees.test.ts` et `tests/unit/open-orders.test.ts`, qui passent les trades par le vrai SDK.
 
+## Ordres introuvables via fetchOrder (404) après 39aa906 (2026-12-06)
+
+Constat en production après déploiement de 39aa906 :
+- fills `confirmed` depuis 10:43:17 UTC ;
+- ordres revisités à 10:43:47 mais toujours `pending` ;
+- collecte : `fetchOrder` répond **404** pour les trois ordres ; les fills confirmés égalent les quantités exécutées.
+
+Cause : sur 404, `confirmTerminal` ne faisait que dater la visite, silencieusement. Polymarket ne renvoie pas ces ordres, exécutés à l'arrivée, par la lecture d'ordre.
+
+Correctif (migration 0009, colonne `reconcile_detail`) :
+- **Preuve admise** : seulement les trades authentifiés du compte, rattachés à l'ordre et réglés `confirmed`. `ok` si tous les fills sont confirmés et totalisent exactement la quantité d'un ordre `filled`.
+- **Cas non résolus, toujours visibles** (motif + alerte) :
+  - règlement en cours : `pending`, puis `indeterminate` au-delà d'1 h ;
+  - fill échoué : `divergent` ;
+  - trades en excès : `divergent` ;
+  - trades insuffisants : `indeterminate` ;
+  - ordre annulé ou expiré : `indeterminate`, l'annulation n'étant pas prouvable par les trades.
+- **Ordre accepté `matched` sans trade encore visible** : plus de fausse divergence. Il reste `pending`, avec réservation conservée, puis passe `indeterminate` avec alerte après 10 min.
+- Jamais de changement d'état ni de passage forcé à `ok` sur un 404.
+
+Tests : `tests/integration/reconcile-404.test.ts`.
+
 ## Mise à jour au réveil (NON exécutée en production)
 
 Le `deploy.sh` en production (cfbb359) est l'ancienne version : on récupère d'abord le commit, pour que la **nouvelle** version du script s'exécute dès le départ. La sauvegarde est configurée avant la migration 0003 (ajout d'une colonne avec valeur par défaut, compatible avec l'ancien code en cas de retour arrière).

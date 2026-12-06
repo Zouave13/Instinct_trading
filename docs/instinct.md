@@ -230,7 +230,8 @@ Principe : un `client_order_id` désigne **une seule** décision, avec **un seul
 - Exécution, réconciliation et règlement :
   - `state` (ex. `filled`) : quantités exécutées connues de DTrader.
   - `upstream_status = matched` : état final normal chez Polymarket d'un ordre exécuté, pas une attente.
-  - `reconcile_state` : `pending` = quantités pas encore confirmées ; `ok` = quantités exécutées (fills non échoués) égales à celles de Polymarket ; `divergent` = écart ou règlement échoué (alerte).
+  - `reconcile_state` : `pending` = quantités pas encore confirmées ; `ok` = confirmé ; `divergent` = écart ou règlement échoué (alerte) ; `indeterminate` = absence non résolue (alerte). `reconcile_detail` en donne le motif.
+  - Un ordre exécuté à l'arrivée peut être introuvable via la lecture d'ordre de Polymarket (404). Le 404 seul ne prouve rien. L'ordre n'est `ok` que si les trades authentifiés du compte qui lui sont rattachés sont tous réglés (`confirmed`) et totalisent exactement sa quantité ; sinon il reste `pending`, `divergent` ou `indeterminate`, et son état n'est jamais modifié sur cette base.
   - Le **règlement on-chain** se lit par fill (`GET /v1/fills`, `settlement_status` : `matched` → `mined` → `confirmed`, ou `failed`). Un règlement `failed` retire l'exécution et marque l'ordre `divergent`.
 - Frais : `fees_paid = null` et `fees_status = "inconnus"` quand un fill taker n'a pas de montant de frais publié (jamais 0 inventé). `fees_estimated_from_schedule` donne l'estimation par le barème du marché, qui n'est jamais un montant constaté. Le cash disponible n'en dépend pas : il est relu au CLOB, donc après débit réel. Dans `/v1/strategies`, `flows.fees` vaut `null` s'il y a des frais inconnus ; `realized_pnl_fee_basis` précise si le réalisé utilise l'estimation.
 - Un ordre `unknown` peut devenir `open`, `filled`… ou être clos par l'administrateur après vérification par hash.
